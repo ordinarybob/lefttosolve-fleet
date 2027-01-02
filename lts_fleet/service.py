@@ -57,6 +57,7 @@ from .config import (
     _CONTROL_CHAR_RE,
     FleetConfig,
     _index_to_worker_label,
+    _path_has_link_component,
     atomic_write_bytes,
     atomic_write_text,
     backend_uses_local_compute,
@@ -135,6 +136,7 @@ from .overseer import (
     run_audit,
     run_race_check,
     run_spot_check,
+    stale_processing_threshold_sec,
     validate_config,
 )
 from .profile_sync import (
@@ -457,36 +459,36 @@ def _resolve_candidate_elan_home(raw_path: str) -> tuple[str, str]:
     Returns ``(resolved_elan_home, lake_bin_path)``, or ``("", "")`` if not found.
     """
     raw = (raw_path or "").strip()
-    if not raw or is_unc_or_network_path(raw):
+    if not raw or _CONTROL_CHAR_RE.search(raw) or "\x00" in raw or is_unc_or_network_path(raw):
         return "", ""
     raw_p = Path(raw).expanduser()
-    if is_link_or_junction(raw_p):
+    if is_unc_or_network_path(raw_p) or _path_has_link_component(raw_p):
         return "", ""
     try:
         base = raw_p.resolve()
     except OSError:
         return "", ""
-    if is_unc_or_network_path(base):
+    if is_unc_or_network_path(base) or _path_has_link_component(base):
         return "", ""
     if base.is_file():
         if base.name.lower() in ("lake", "lake.exe", "elan", "elan.exe") and base.parent.name.lower() == "bin":
             base = base.parent.parent
         else:
             base = base.parent
-    if not base.is_dir() or is_link_or_junction(base):
+    if not base.is_dir() or _path_has_link_component(base):
         return "", ""
 
     lake_names = ("lake.exe", "lake") if sys.platform == "win32" else ("lake",)
 
     def _find_lake(elan_dir: Path) -> str:
-        if is_link_or_junction(elan_dir):
+        if _path_has_link_component(elan_dir):
             return ""
         bdir = elan_dir / "bin"
-        if not bdir.is_dir() or is_link_or_junction(bdir):
+        if not bdir.is_dir() or _path_has_link_component(bdir):
             return ""
         for nm in lake_names:
             cand = bdir / nm
-            if cand.is_file() and not is_link_or_junction(cand) and (sys.platform == "win32" or os.access(cand, os.X_OK)):
+            if cand.is_file() and not _path_has_link_component(cand) and (sys.platform == "win32" or os.access(cand, os.X_OK)):
                 return str(cand)
         return ""
 
@@ -504,8 +506,86 @@ def _resolve_candidate_elan_home(raw_path: str) -> tuple[str, str]:
     for cand_dir in candidates:
         lk = _find_lake(cand_dir)
         if lk:
-            return str(cand_dir.resolve()), lk
+            try:
+                res_dir = cand_dir.resolve()
+            except OSError:
+                continue
+            if is_unc_or_network_path(res_dir) or _path_has_link_component(res_dir):
+                continue
+            return str(res_dir), lk
     return "", ""
+
+
+def _default_auto_elan_home_keys() -> set[str]:
+    """Return normalized path keys for default auto-discovered Elan homes (`ELAN_HOME` env and `~/.elan`)."""
+    keys: set[str] = set()
+    raw_cands: list[str] = [str(Path.home() / ".elan")]
+    env_elan = str(os.environ.get("ELAN_HOME") or "").strip()
+    if env_elan:
+        raw_cands.append(env_elan)
+    for raw in raw_cands:
+        if not raw or _CONTROL_CHAR_RE.search(raw) or "\x00" in raw or is_unc_or_network_path(raw):
+            continue
+        expanded = os.path.expandvars(raw).strip()
+        if not expanded or _CONTROL_CHAR_RE.search(expanded) or "\x00" in expanded or is_unc_or_network_path(expanded):
+            continue
+        p = Path(expanded).expanduser()
+        if is_unc_or_network_path(p) or not p.is_absolute() or _path_has_link_component(p):
+            continue
+        try:
+            res = p.resolve()
+        except OSError:
+            continue
+        if is_unc_or_network_path(res) or _path_has_link_component(res):
+            continue
+        keys.add(_norm_ws_key(res))
+        if res.name.lower() == "bin":
+            keys.add(_norm_ws_key(res.parent))
+    return keys
+
+
+def _normalize_backend_for_restart_diff(be: Any) -> dict[str, Any]:
+    """Canonicalize backend config for restart-impact diffing.
+
+    On a `local` provider, `nodes: []` and the default single local node
+    `[{"id": "local", "transport": "local", "tags": ["default"]}]` are semantically identical.
+    """
+    src = copy.deepcopy(be) if isinstance(be, dict) else {}
+    raw_prov = str(src.get("provider") or "local").strip()
+    prov_low = raw_prov.lower() or "local"
+    norm_prov = prov_low if prov_low in ("local", "ssh", "http", "hybrid") else raw_prov
+    opts = src.get("options") if isinstance(src.get("options"), dict) else {}
+    fallback_local = bool(src.get("fallback_local", True))
+    raw_nodes = src.get("nodes") if isinstance(src.get("nodes"), list) else []
+    norm_nodes = list(raw_nodes)
+    if norm_prov == "local" and len(norm_nodes) == 1 and isinstance(norm_nodes[0], dict):
+        n0 = norm_nodes[0]
+        extra_keys = set(n0.keys()) - {"id", "transport", "tags"}
+        n0_id = str(n0.get("id") or "local").strip().lower()
+        n0_tr = str(n0.get("transport") or "local").strip().lower()
+        raw_tags = n0.get("tags")
+        tags_is_default = (
+            raw_tags is None
+            or (
+                isinstance(raw_tags, list)
+                and (
+                    len(raw_tags) == 0
+                    or [str(t).strip().lower() for t in raw_tags] == ["default"]
+                )
+            )
+        )
+        if not extra_keys and n0_id == "local" and n0_tr == "local" and tags_is_default:
+            norm_nodes = []
+    out: dict[str, Any] = {
+        k: v
+        for k, v in src.items()
+        if k not in ("provider", "fallback_local", "nodes", "options")
+    }
+    out["provider"] = norm_prov
+    out["fallback_local"] = fallback_local
+    out["nodes"] = norm_nodes
+    out["options"] = opts
+    return out
 
 
 def _clean_path_str(val: Any, field: str, errors: dict[str, str], *, allow_unc: bool = False) -> str:
@@ -1399,6 +1479,7 @@ def validate_settings_payload(
     current_data: dict[str, Any],
     *,
     workspace_root: Path | None = None,
+    config_dir: Path | None = None,
     allow_plugins: bool | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Validate and normalize a schema_version 2 Settings payload against shared config bounds."""
@@ -1407,11 +1488,17 @@ def validate_settings_payload(
     if not isinstance(payload, dict):
         return out, {"_root": "Settings payload must be a JSON object."}
     if allow_plugins is None:
-        plugins_allowed = (
-            is_workspace_trusted_for_plugins(workspace_root)
-            if workspace_root is not None
-            else False
-        )
+        if config_dir is not None and workspace_root is not None:
+            plugins_allowed = (
+                is_workspace_trusted_for_plugins(config_dir)
+                and is_workspace_trusted_for_plugins(workspace_root)
+            )
+        elif workspace_root is not None:
+            plugins_allowed = is_workspace_trusted_for_plugins(workspace_root)
+        elif config_dir is not None:
+            plugins_allowed = is_workspace_trusted_for_plugins(config_dir)
+        else:
+            plugins_allowed = False
     else:
         plugins_allowed = bool(allow_plugins)
 
@@ -1949,10 +2036,14 @@ def validate_settings_payload(
                             is_non_default = val != default_val
                             has_sep = ("/" in val) or ("\\" in val)
                             p_val = Path(val).expanduser()
-                            if has_sep and not p_val.is_absolute():
-                                errors[fkey] = "Relative paths containing directory separators are not permitted."
+                            if (has_sep or key == "elan_home") and not p_val.is_absolute():
+                                errors[fkey] = (
+                                    "Must be an absolute directory path."
+                                    if key == "elan_home"
+                                    else "Relative paths containing directory separators are not permitted."
+                                )
                                 continue
-                            if is_link_or_junction(p_val):
+                            if is_link_or_junction(p_val) or (p_val.is_absolute() and _path_has_link_component(p_val)):
                                 errors[fkey] = "Symlink or junction tool paths are not permitted."
                                 continue
                             if is_non_default and not plugins_allowed and val != str(cur_tools.get(key) or ""):
@@ -2206,7 +2297,7 @@ def _probe_backend_health_bounded(
     is_local = provider.lower() == "local"
     tsec = max(0.1, min(_MAX_BACKEND_PROBE_TIMEOUT_SEC, float(timeout_sec)))
     eff_allow_plugins = (
-        is_workspace_trusted_for_plugins(cfg.paths.root)
+        cfg.is_trusted_for_plugins()
         if allow_plugins is None
         else bool(allow_plugins)
     )
@@ -3598,7 +3689,7 @@ class FleetService:
             # Validate target config load BEFORE mutating self.config_path
             cfg = FleetConfig.load(explicit_path=cfg_p, allow_corrupt=True)
             cfg_parent = cfg_p.parent.resolve()
-            if _norm_ws_key(cfg.paths.root) != _norm_ws_key(cfg_parent) and not is_workspace_trusted_for_plugins(cfg_parent):
+            if _norm_ws_key(cfg.paths.root) != _norm_ws_key(cfg_parent) and not cfg.is_trusted_for_plugins():
                 raise ValueError(
                     f"Refusing untrusted workspace_dir redirect from '{cfg_parent}' to '{cfg.paths.root}'."
                 )
@@ -3649,7 +3740,7 @@ class FleetService:
         ).hexdigest()
         cache_key = (
             f"{_norm_ws_key(cfg.config_path)}|{_config_version(cfg.config_path)}|"
-            f"{is_workspace_trusted_for_plugins(cfg.paths.root)}|{bcfg_hash}"
+            f"{cfg.is_trusted_for_plugins()}|{bcfg_hash}"
         )
         ttl_sec = _LOCAL_BACKEND_HEALTH_CACHE_TTL_SEC if is_local else _BACKEND_HEALTH_CACHE_TTL_SEC
 
@@ -4348,13 +4439,55 @@ class FleetService:
             }
             sub_info = audit.get("submitter")
             sub_hbs = sub_info.get("heartbeats") if isinstance(sub_info, dict) and isinstance(sub_info.get("heartbeats"), dict) else {}
+            sub_slot_live_raw = sub_info.get("submitter_slot_live") if isinstance(sub_info, dict) else None
+            if isinstance(sub_slot_live_raw, bool):
+                submitter_slot_live = sub_slot_live_raw
+            else:
+                gate_snap = audit.get("compile_gate_snapshot") if isinstance(audit.get("compile_gate_snapshot"), dict) else {}
+                local_sub_slot = any(
+                    str(s.get("worker") or "").strip().lower().startswith("submitter")
+                    or str(s.get("label") or "").strip().lower().startswith("verify:")
+                    for s in (gate_snap.get("active_slots") or [])
+                    if isinstance(s, dict)
+                )
+                be_name_snap = str(audit.get("backend") or cfg_be_provider or "local").strip().lower()
+                host_d_snap = audit.get("host") if isinstance(audit.get("host"), dict) else {}
+                slots_active_snap = int(host_d_snap.get("compile_slots_active", 0) or 0)
+                submitter_slot_live = local_sub_slot or (be_name_snap == "local" and slots_active_snap > 0)
+            stale_hb_submitters: set[str] = set()
             if isinstance(sub_info, dict) and isinstance(sub_hbs, dict):
                 for sname, hb in sub_hbs.items():
                     if not isinstance(hb, dict):
                         continue
                     d_rec = live_by_name.get(str(sname))
                     if d_rec is not None:
-                        hb["alive"] = bool(d_rec.get("running") or d_rec.get("external"))
+                        d_live = bool(d_rec.get("running") or d_rec.get("external"))
+                        if not d_live:
+                            hb["alive"] = False
+                        else:
+                            hb_state = str(hb.get("state") or "unknown").strip().lower()
+                            max_hb_age = (
+                                stale_processing_threshold_sec(submitter_slot_live=bool(submitter_slot_live))
+                                if hb_state in ("verifying", "sending")
+                                else 300.0
+                            )
+                            raw_age = hb.get("age_sec")
+                            hb_age = (
+                                float(raw_age)
+                                if _is_real_num(raw_age) and math.isfinite(float(raw_age))
+                                else None
+                            )
+                            hb_pid = int(hb.get("pid", 0) or 0)
+                            d_pid = int(d_rec.get("pid", 0) or 0)
+                            same_or_unknown_pid = (d_pid <= 0 or hb_pid <= 0 or d_pid == hb_pid)
+                            if same_or_unknown_pid and (
+                                (hb_age is not None and hb_age >= max_hb_age)
+                                or (hb_age is None and hb.get("alive") is False)
+                            ):
+                                hb["alive"] = False
+                                stale_hb_submitters.add(str(sname))
+                            else:
+                                hb["alive"] = True
             # Recompute live daemon/pause-derived fleet flags over snapshot data
             raw_flags = audit.get("fleet_flags") if isinstance(audit.get("fleet_flags"), list) else []
             live_flags = [
@@ -4380,6 +4513,7 @@ class FleetService:
                 dname
                 for dname, d_rec in live_by_name.items()
                 if (str(d_rec.get("kind") or "") == "submitter" or dname.startswith("submitter"))
+                and dname not in stale_hb_submitters
                 and bool(d_rec.get("running") or d_rec.get("external"))
             }
             sub_handoff = sub_info.get("handoff") if isinstance(sub_info, dict) and isinstance(sub_info.get("handoff"), dict) else {}
@@ -4388,9 +4522,12 @@ class FleetService:
             pending_n = int(sub_handoff.get("pending", 0) or 0)
             processing_n = int(sub_handoff.get("processing", 0) or 0)
             oldest_proc_sec = float(sub_info.get("oldest_processing_sec", 0.0) or 0.0) if isinstance(sub_info, dict) else 0.0
+            stale_proc_thresh = stale_processing_threshold_sec(
+                submitter_slot_live=bool(alive_submitters and submitter_slot_live)
+            )
             if pending_n > 0 and not alive_submitters:
                 live_flags.append("SUBMITTER_OFFLINE_WITH_PENDING")
-            if processing_n > 0 and (not alive_submitters or oldest_proc_sec > 2400.0):
+            if processing_n > 0 and (not alive_submitters or oldest_proc_sec > stale_proc_thresh):
                 live_flags.append(f"STALE_PROCESSING ({processing_n})")
             for sname in cfg.submitter_names:
                 unsent_n = int(per_repo_unsent.get(sname, 0) or 0)
@@ -4734,11 +4871,12 @@ class FleetService:
         realtime_metrics.pop("uncached_pending_ids", None)
 
         # profile_sync.compute_realtime_metrics reads audit["verified_solves_per_hour"] directly
-        pending_handoff_total = int(realtime_metrics.get("pending_proofs_queued", 0) or 0) + int(
+        in_flight_count = int(realtime_metrics.get("pending_proofs_queued", 0) or 0) + int(
             realtime_metrics.get("pending_proofs_uploading", 0) or 0
         )
+        pending_handoff_total = in_flight_count + int(realtime_metrics.get("pending_proofs_sent", 0) or 0)
         realtime_metrics.setdefault("pending_handoff_total", pending_handoff_total)
-        realtime_metrics.setdefault("in_flight_count", pending_handoff_total)
+        realtime_metrics.setdefault("in_flight_count", in_flight_count)
         realtime_metrics["checks_1h"] = int(audit.get("checks_1h", 0) or 0)
         realtime_metrics["checks_pass_1h"] = int(audit.get("checks_pass_1h", 0) or 0)
         realtime_metrics["verified_source"] = "overseer"
@@ -5381,14 +5519,46 @@ class FleetService:
         resolved_elan = ""
         raw_override = (elan_home_override or "").strip()
         if raw_override:
-            cand_elan, _cand_lake = _resolve_candidate_elan_home(raw_override)
-            if cand_elan:
+            is_trusted = cfg.is_trusted_for_plugins()
+            default_elan_keys = _default_auto_elan_home_keys()
+            matches_default = False
+            cand_elan = ""
+            if is_trusted:
+                cand_elan, _cand_lake = _resolve_candidate_elan_home(raw_override)
+            else:
+                raw_p = Path(raw_override).expanduser()
+                if (
+                    not is_unc_or_network_path(raw_override)
+                    and not is_unc_or_network_path(raw_p)
+                    and not _path_has_link_component(raw_p)
+                ):
+                    try:
+                        res_p = raw_p.resolve()
+                    except OSError:
+                        res_p = None
+                    if res_p is not None and not is_unc_or_network_path(res_p) and not _path_has_link_component(res_p):
+                        matches_default = (
+                            _norm_ws_key(res_p) in default_elan_keys
+                            or (res_p.name.lower() == "bin" and _norm_ws_key(res_p.parent) in default_elan_keys)
+                        )
+                        if matches_default:
+                            cand_elan, _cand_lake = _resolve_candidate_elan_home(raw_override)
+                            if cand_elan and _norm_ws_key(cand_elan) not in default_elan_keys:
+                                cand_elan = ""
+            override_allowed = is_trusted or matches_default
+            if not override_allowed:
+                elan_override_error = (
+                    "Custom elan_home override is blocked for untrusted workspaces. "
+                    "Trust this workspace for plugins first, or use the default ELAN_HOME / ~/.elan location."
+                )
+            elif cand_elan:
                 resolved_elan = cand_elan
-                tools_d = cfg.data.get("tools")
-                if not isinstance(tools_d, dict):
-                    tools_d = {}
-                    cfg.data["tools"] = tools_d
-                tools_d["elan_home"] = cand_elan
+                if is_trusted:
+                    tools_d = cfg.data.get("tools")
+                    if not isinstance(tools_d, dict):
+                        tools_d = {}
+                        cfg.data["tools"] = tools_d
+                    tools_d["elan_home"] = cand_elan
             else:
                 elan_override_error = (
                     f"No Lean 4 (lake) binary was found inside '{raw_override}'. "
@@ -5405,8 +5575,9 @@ class FleetService:
         report = collect_doctor_report(cfg, **doctor_kwargs)
         elan_env = cfg.resolve_elan_env()
         lake_path = cfg.resolve_lake(elan_env) or ""
+        trusted_cfg_elan = cfg._trusted_tool_value("elan_home", str((cfg.data.get("tools") or {}).get("elan_home") or ""))
         effective_elan_home = resolved_elan or str(
-            (cfg.data.get("tools") or {}).get("elan_home") or elan_env.get("ELAN_HOME") or ""
+            elan_env.get("ELAN_HOME") or trusted_cfg_elan or ""
         )
         gh_check_err = any(
             c.get("id") == "gh" and c.get("status") == "err"
@@ -5468,7 +5639,10 @@ class FleetService:
         with self._lock:
             cfg_path = self.config_path
             pinned_cfg = FleetConfig.load(explicit_path=cfg_path, allow_corrupt=True)
-        cfg_key = f"{_norm_ws_key(cfg_path)}\x00{_config_version(cfg_path)}\x00{clean_elan}"
+        cfg_key = (
+            f"{_norm_ws_key(cfg_path)}\x00{_config_version(cfg_path)}\x00"
+            f"{pinned_cfg.is_trusted_for_plugins()}\x00{clean_elan}"
+        )
 
         with self._doctor_lock:
             if not force:
@@ -5725,7 +5899,7 @@ class FleetService:
             self._assert_workspace_locked(expected_workspace)
             cur_cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=True)
             base_data = _sanitize_baseline_config(cur_cfg.data)
-            allow_plugins = is_workspace_trusted_for_plugins(cur_cfg.paths.root)
+            allow_plugins = cur_cfg.is_trusted_for_plugins()
             cur_root = cur_cfg.paths.root
             cur_cfg_path = cur_cfg.config_path
         raw_prov = backend.get("provider")
@@ -5995,7 +6169,7 @@ class FleetService:
             # Load target baseline read-only BEFORE creating any directory or mutating self.config_path
             base_cfg = FleetConfig.load(explicit_path=target_cfg_p, allow_corrupt=True) if need_switch else cur_cfg
             t_parent = target_cfg_p.parent.resolve() if target_cfg_p.parent.exists() else target_cfg_p.parent
-            if _norm_ws_key(base_cfg.paths.root) != _norm_ws_key(t_parent) and not is_workspace_trusted_for_plugins(t_parent):
+            if _norm_ws_key(base_cfg.paths.root) != _norm_ws_key(t_parent) and not base_cfg.is_trusted_for_plugins():
                 raise ValueError(
                     f"Refusing untrusted workspace_dir redirect from '{t_parent}' to '{base_cfg.paths.root}'."
                 )
@@ -6005,7 +6179,7 @@ class FleetService:
                     code="provision_running",
                 )
             base_data = _sanitize_baseline_config(base_cfg.data)
-            if not is_workspace_trusted_for_plugins(t_parent):
+            if not base_cfg.is_trusted_for_plugins():
                 base_data.pop("workspace_dir", None)
 
             raw_gh_in = params.get("handle") if (params.get("handle") is not None) else params.get("github_handle")
@@ -6132,6 +6306,8 @@ class FleetService:
                 update_payload,
                 base_data,
                 workspace_root=base_cfg.paths.root,
+                config_dir=base_cfg.config_path.parent,
+                allow_plugins=base_cfg.is_trusted_for_plugins(),
             )
             if v_errs:
                 raise ValueError("; ".join(f"{k}: {v}" for k, v in v_errs.items()))
@@ -7160,6 +7336,8 @@ class FleetService:
                     payload,
                     old_data,
                     workspace_root=cfg.paths.root,
+                    config_dir=cfg.config_path.parent,
+                    allow_plugins=cfg.is_trusted_for_plugins(),
                 )
                 if errors:
                     return {"ok": False, "errors": errors}
@@ -7243,7 +7421,9 @@ class FleetService:
         old_uses_local = backend_uses_local_compute(old_data)
         new_uses_local = backend_uses_local_compute(validated)
         is_local_backend = str(new_be.get("provider") or "local").strip().lower() in ("", "local")
-        backend_changed = old_be != new_be
+        backend_changed = (
+            _normalize_backend_for_restart_diff(old_be) != _normalize_backend_for_restart_diff(new_be)
+        )
 
         old_hyg = old_data.get("hygiene") if isinstance(old_data.get("hygiene"), dict) else {}
         new_hyg = validated.get("hygiene") if isinstance(validated.get("hygiene"), dict) else {}

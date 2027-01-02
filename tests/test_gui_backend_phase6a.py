@@ -91,6 +91,7 @@ _ENV_KEYS_TO_ISOLATE = (
     "LTS_WORKER_TOKEN",
     "LTS_UI_PREFS_PATH",
     "LTS_FLEET_ALLOW_PLUGINS",
+    "LTS_FLEET_TRUSTED_PLUGIN_ROOTS",
     "GIT_CURL_VERBOSE",
     "GIT_TRACE_CURL",
     "GIT_TRACE_CURL_NO_DATA",
@@ -273,7 +274,15 @@ class TestConfigResourcesDaemonCtlPhase6A(_Phase6ABase):
             mock.patch.object(sys, "platform", "win32"),
             mock.patch.object(cfg_mod.shutil, "which", return_value=str(wsl_bash)),
         ):
-            resolved = c.resolve_bash()
+            # Untrusted workspace ignores custom tools.git_bin override
+            resolved_untrusted = c.resolve_bash()
+            if resolved_untrusted is not None:
+                self.assertNotEqual(Path(resolved_untrusted).resolve(), bash_exe.resolve())
+            with mock.patch.object(FleetConfig, "_well_known_tool_paths", return_value=[]):
+                self.assertIsNone(c.tool_bin("git_bin", ()))
+            # Trusted workspace honors custom tools.git_bin and resolves sibling Git Bash
+            with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.ws.resolve())}):
+                resolved = c.resolve_bash()
         self.assertIsNotNone(resolved)
         self.assertEqual(Path(resolved).resolve(), bash_exe.resolve())
 
@@ -356,15 +365,35 @@ class TestConfigResourcesDaemonCtlPhase6A(_Phase6ABase):
         data = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         data["tools"] = {"elan_home": str(custom_elan / "bin")}
         c_bin = FleetConfig(data, self.cfg_path)
-        env_bin = c_bin.resolve_elan_env()
+        with (
+            mock.patch.object(Path, "home", return_value=fake_home),
+            mock.patch.dict(os.environ, {"ELAN_HOME": str(self.ws / "missing_elan")}, clear=False),
+        ):
+            # Untrusted workspace must ignore custom tools.elan_home override
+            env_untrusted = c_bin.resolve_elan_env()
+            self.assertEqual(Path(env_untrusted["ELAN_HOME"]).resolve(), (fake_home / ".elan").resolve())
+            self.assertNotEqual(Path(env_untrusted["ELAN_HOME"]).resolve(), custom_elan.resolve())
+
+            with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.ws.resolve())}, clear=False):
+                env_bin = c_bin.resolve_elan_env()
         self.assertEqual(Path(env_bin["ELAN_HOME"]).resolve(), custom_elan.resolve())
         self.assertNotIn("bin" + os.sep + "bin", env_bin["PATH"])
 
-        # Unexpanded env var syntax ($CUSTOM_ELAN) must expand before use
+        # Unexpanded env var syntax ($CUSTOM_ELAN) must expand before use on trusted workspace
         data["tools"] = {"elan_home": "$CUSTOM_ELAN"}
         c_var = FleetConfig(data, self.cfg_path)
-        with mock.patch.dict(os.environ, {"CUSTOM_ELAN": str(custom_elan)}, clear=False):
-            env_var = c_var.resolve_elan_env()
+        with (
+            mock.patch.object(Path, "home", return_value=fake_home),
+            mock.patch.dict(
+                os.environ,
+                {"ELAN_HOME": str(self.ws / "missing_elan"), "CUSTOM_ELAN": str(custom_elan)},
+                clear=False,
+            ),
+        ):
+            env_var_untrusted = c_var.resolve_elan_env()
+            self.assertEqual(Path(env_var_untrusted["ELAN_HOME"]).resolve(), (fake_home / ".elan").resolve())
+            with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.ws.resolve())}, clear=False):
+                env_var = c_var.resolve_elan_env()
         self.assertEqual(Path(env_var["ELAN_HOME"]).resolve(), custom_elan.resolve())
 
     def test_is_safe_ssh_key_path_rejects_unc_control_and_symlinks(self) -> None:

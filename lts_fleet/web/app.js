@@ -280,6 +280,7 @@
     settingsTouchedAgg: false,
     settingsTouchedBackendNodes: false,
     settingsRedactedNodeIds: new Set(),
+    settingsLastBackendProvider: "",
     wizardSpeed: "balanced",
     wizardTouched: new Set(),
     wizardVisitedSteps: new Set([1]),
@@ -2388,6 +2389,7 @@
     state.settingsEditSeq = 0;
     state.settingsRedactedNodeIds = new Set();
     state.settingsTouchedBackendNodes = false;
+    state.settingsLastBackendProvider = "";
     state.cargo = {
       step: 1,
       loading: false,
@@ -2514,6 +2516,17 @@
     const provSelReset = $("set-backend-provider");
     if (provSelReset) {
       provSelReset.querySelectorAll("option[data-custom-provider]").forEach((opt) => opt.remove());
+    }
+    const nodesWrapReset = $("set-backend-nodes-wrap");
+    if (nodesWrapReset && ("open" in nodesWrapReset || String(nodesWrapReset.tagName || "").toUpperCase() === "DETAILS")) {
+      nodesWrapReset.open = false;
+    }
+    const nodesHintReset = $("set-backend-nodes-hint");
+    if (nodesHintReset) {
+      nodesHintReset.textContent = "";
+      if (nodesHintReset.classList && typeof nodesHintReset.classList.add === "function") {
+        nodesHintReset.classList.add("hidden");
+      }
     }
     renderWizardRemoteNodes();
     toggleHidden("wiz-remote-test-result", true);
@@ -16637,10 +16650,13 @@
     const beOpts = curBe.options && typeof curBe.options === "object" && !Array.isArray(curBe.options)
       ? curBe.options
       : null;
-    const fallbackLocal =
+    const fallbackDefault =
       beOpts && typeof beOpts.fallback_local === "boolean"
         ? beOpts.fallback_local
-        : getChecked("set-backend-fallback", curBe.fallback_local !== false);
+        : curBe.fallback_local !== false;
+    const fallbackLocal = hasEl("set-backend-fallback")
+      ? getChecked("set-backend-fallback", fallbackDefault)
+      : fallbackDefault;
     if (fallbackLocal) return false;
     if (provider !== "hybrid") {
       return true;
@@ -16678,10 +16694,17 @@
     const remoteOnly = isSettingsRemoteOnly(settingsData);
     const refSettings = settingsData && typeof settingsData === "object" ? settingsData : state.settings;
     const curBe = (refSettings && refSettings.config && refSettings.config.backend) || {};
+    const curBeOpts = curBe.options && typeof curBe.options === "object" && !Array.isArray(curBe.options)
+      ? curBe.options
+      : null;
     const curSub = (refSettings && refSettings.config && refSettings.config.submission) || {};
     const provider = String(getVal("set-backend-provider", curBe.provider || "local"))
       .trim()
       .toLowerCase();
+    const prevProvider =
+      String(state.settingsLastBackendProvider || "").trim().toLowerCase() ||
+      String(curBe.provider || "local").trim().toLowerCase() ||
+      "local";
     const subMode = String(getVal("set-sub-mode", curSub.mode || "site")).trim().toLowerCase();
     const showNodes = BUILTIN_REMOTE_PROVIDERS.has(provider);
     const showFallback = provider !== "local";
@@ -16695,6 +16718,111 @@
     toggleHidden("set-backend-fallback-wrap", !showFallback);
     toggleHidden("set-backend-nodes-wrap", !showNodes);
     toggleHidden("set-sub-ssh-field", subMode === "pr");
+
+    let nodesEmpty = false;
+    let nodesHasRemote = false;
+    if (hasEl("set-backend-nodes-json")) {
+      const nodesRaw = getVal("set-backend-nodes-json").trim();
+      if (!nodesRaw) {
+        nodesEmpty = true;
+      } else {
+        try {
+          const parsedNodes = JSON.parse(nodesRaw);
+          if (Array.isArray(parsedNodes)) {
+            nodesEmpty = parsedNodes.length === 0;
+            nodesHasRemote = parsedNodes.some(
+              (n) =>
+                n &&
+                typeof n === "object" &&
+                !Array.isArray(n) &&
+                String(n.transport || "").trim().toLowerCase() !== "local"
+            );
+          }
+        } catch (_e) {
+          // Leave hints quiet while the user edits invalid JSON
+        }
+      }
+    } else if (Array.isArray(curBe.nodes)) {
+      nodesEmpty = curBe.nodes.length === 0;
+      nodesHasRemote = curBe.nodes.some(
+        (n) =>
+          n &&
+          typeof n === "object" &&
+          !Array.isArray(n) &&
+          String(n.transport || "").trim().toLowerCase() !== "local"
+      );
+    } else {
+      nodesEmpty = true;
+    }
+
+    const switchedFromLocal = prevProvider === "local" && provider !== "local";
+    const needsRemoteNodes = nodesEmpty || (switchedFromLocal && !nodesHasRemote);
+    const hasSingleHostOpts = Boolean(
+      String(curBe.provider || "").trim().toLowerCase() === provider &&
+        curBeOpts &&
+        (String(curBeOpts.host || "").trim() || String(curBeOpts.url || "").trim())
+    );
+    const showEmptyHint =
+      showNodes &&
+      !hasSingleHostOpts &&
+      (nodesEmpty || (provider !== "hybrid" && !nodesHasRemote) || (switchedFromLocal && !nodesHasRemote));
+
+    const nodesWrap = $("set-backend-nodes-wrap");
+    if (nodesWrap) {
+      if (showNodes && switchedFromLocal && needsRemoteNodes) {
+        if ("open" in nodesWrap || String(nodesWrap.tagName || "").toUpperCase() === "DETAILS") {
+          nodesWrap.open = true;
+        }
+        if (nodesWrap.classList && typeof nodesWrap.classList.remove === "function") {
+          nodesWrap.classList.remove("collapsed");
+        }
+      }
+      let hintEl = $("set-backend-nodes-hint");
+      if (
+        !hintEl &&
+        showEmptyHint &&
+        typeof document !== "undefined" &&
+        typeof document.createElement === "function"
+      ) {
+        hintEl = document.createElement("p");
+        hintEl.id = "set-backend-nodes-hint";
+        hintEl.className = "field-help";
+        const fieldContainer =
+          typeof nodesWrap.querySelector === "function"
+            ? nodesWrap.querySelector(".field") || nodesWrap
+            : nodesWrap;
+        const errNode =
+          fieldContainer && typeof fieldContainer.querySelector === "function"
+            ? fieldContainer.querySelector(".field-error")
+            : null;
+        if (errNode && errNode.parentNode && typeof errNode.parentNode.insertBefore === "function") {
+          errNode.parentNode.insertBefore(hintEl, errNode);
+        } else if (fieldContainer && typeof fieldContainer.appendChild === "function") {
+          fieldContainer.appendChild(hintEl);
+        }
+      }
+      if (hintEl) {
+        if (showEmptyHint) {
+          const exampleHint =
+            provider === "ssh"
+              ? 'No remote nodes configured yet. Add an SSH node, e.g. [{"id":"remote-1","transport":"ssh","host":"user@server","remote_fc_dir":"/path/to/repo"}].'
+              : provider === "http"
+                ? 'No remote nodes configured yet. Add an HTTP helper node, e.g. [{"id":"remote-1","transport":"http","url":"http://127.0.0.1:8790","token":"$LTS_WORKER_TOKEN"}].'
+                : 'No remote nodes configured yet. Add compute nodes (local and/or ssh/http), e.g. [{"id":"local","transport":"local","tags":["default"]},{"id":"remote-1","transport":"ssh","host":"user@server","remote_fc_dir":"/path/to/repo"}].';
+          hintEl.textContent = exampleHint;
+          if (hintEl.classList && typeof hintEl.classList.remove === "function") {
+            hintEl.classList.remove("hidden");
+          }
+        } else {
+          hintEl.textContent = "";
+          if (hintEl.classList && typeof hintEl.classList.add === "function") {
+            hintEl.classList.add("hidden");
+          }
+        }
+      }
+    }
+    state.settingsLastBackendProvider = provider || "local";
+
     const poolsListEl = $("set-pools-list");
     if (poolsListEl && typeof poolsListEl.querySelectorAll === "function") {
       poolsListEl.querySelectorAll(".js-pool-affinity-field").forEach((el) => {
@@ -16717,8 +16845,23 @@
     setVal("set-handle", c.github_handle || "");
     setVal("set-agg", c.aggressiveness || "balanced");
 
+    const beOpts =
+      be.options && typeof be.options === "object" && !Array.isArray(be.options) ? be.options : null;
+    const initialFallbackLocal =
+      beOpts && typeof beOpts.fallback_local === "boolean"
+        ? beOpts.fallback_local
+        : be.fallback_local !== false;
     setBackendProviderValue(be.provider || "local");
-    setChecked("set-backend-fallback", be.fallback_local !== false);
+    setChecked("set-backend-fallback", initialFallbackLocal);
+    state.settingsLastBackendProvider = String(be.provider || "local").trim().toLowerCase() || "local";
+    const nodesWrapPop = $("set-backend-nodes-wrap");
+    if (
+      nodesWrapPop &&
+      state.settingsLastBackendProvider === "local" &&
+      ("open" in nodesWrapPop || String(nodesWrapPop.tagName || "").toUpperCase() === "DETAILS")
+    ) {
+      nodesWrapPop.open = false;
+    }
     const rawNodesVal = Array.isArray(be.nodes) ? be.nodes : [];
     state.settingsRedactedNodeIds = new Set();
     const displayNodesVal = rawNodesVal.map((item) => {
@@ -17079,25 +17222,85 @@
         })(),
         nudge_command_argv: argvParsed,
       },
-      backend: backendProviderLow === "local"
-        ? {
+      backend: (() => {
+        const curBeProviderLow = String(curBe.provider || "local").trim().toLowerCase() || "local";
+        const curBeOpts =
+          curBe.options && typeof curBe.options === "object" && !Array.isArray(curBe.options)
+            ? curBe.options
+            : null;
+        if (backendProviderLow === "local") {
+          if (curBeProviderLow === "local") {
+            const preserved =
+              curBe && typeof curBe === "object" && !Array.isArray(curBe) ? cloneJson(curBe) : {};
+            preserved.provider = "local";
+            if (typeof preserved.fallback_local !== "boolean") {
+              preserved.fallback_local = true;
+            }
+            if (!Array.isArray(preserved.nodes)) {
+              preserved.nodes = [];
+            } else {
+              preserved.nodes = preserved.nodes.map((item) => {
+                if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+                const outNode = { ...item };
+                if (Boolean(outNode.has_token) && !String(outNode.token || "").trim()) {
+                  outNode.token = REDACTED_SENTINEL;
+                }
+                delete outNode.has_token;
+                return outNode;
+              });
+            }
+            if (
+              !preserved.options ||
+              typeof preserved.options !== "object" ||
+              Array.isArray(preserved.options)
+            ) {
+              preserved.options = {};
+            } else {
+              if (
+                Boolean(preserved.options.has_token) &&
+                !String(preserved.options.token || "").trim()
+              ) {
+                preserved.options.token = REDACTED_SENTINEL;
+              }
+              delete preserved.options.has_token;
+            }
+            return preserved;
+          }
+          return {
             provider: "local",
             fallback_local: true,
             nodes: [],
             options: {},
+          };
+        }
+        const fallbackDefault =
+          curBeOpts && typeof curBeOpts.fallback_local === "boolean"
+            ? curBeOpts.fallback_local
+            : curBe.fallback_local !== false;
+        const fallbackLocalVal = hasEl("set-backend-fallback")
+          ? getChecked("set-backend-fallback", fallbackDefault)
+          : fallbackDefault;
+        let preservedOpts = {};
+        if (String(curBe.provider || "").trim().toLowerCase() === backendProviderLow && curBeOpts) {
+          preservedOpts = cloneJson(curBeOpts);
+          if (Boolean(preservedOpts.has_token) && !String(preservedOpts.token || "").trim()) {
+            preservedOpts.token = REDACTED_SENTINEL;
           }
-        : {
-            provider: backendProviderVal,
-            fallback_local: getChecked("set-backend-fallback", curBe.fallback_local !== false),
-            nodes: nodesParsed,
-            options:
-              String(curBe.provider || "").trim().toLowerCase() === backendProviderLow &&
-              !BUILTIN_REMOTE_PROVIDERS.has(backendProviderLow) &&
-              curBe.options &&
-              typeof curBe.options === "object"
-                ? cloneJson(curBe.options)
-                : {},
-          },
+          delete preservedOpts.has_token;
+          if (
+            typeof preservedOpts.fallback_local === "boolean" &&
+            preservedOpts.fallback_local !== fallbackLocalVal
+          ) {
+            delete preservedOpts.fallback_local;
+          }
+        }
+        return {
+          provider: backendProviderVal,
+          fallback_local: fallbackLocalVal,
+          nodes: nodesParsed,
+          options: preservedOpts,
+        };
+      })(),
       tools: {
         ...cloneJson(curTools),
         elan_home: getVal("set-tool-elan", curTools.elan_home || "").trim(),
@@ -17160,25 +17363,85 @@
     } else if (Array.isArray(curBe.nodes)) {
       nodesParsed = cloneJson(curBe.nodes);
     }
-    const draftBackend = providerLow === "local"
-      ? {
+    const draftBackend = (() => {
+      const curBeProviderLow = String(curBe.provider || "local").trim().toLowerCase() || "local";
+      const curBeOpts =
+        curBe.options && typeof curBe.options === "object" && !Array.isArray(curBe.options)
+          ? curBe.options
+          : null;
+      if (providerLow === "local") {
+        if (curBeProviderLow === "local") {
+          const preserved =
+            curBe && typeof curBe === "object" && !Array.isArray(curBe) ? cloneJson(curBe) : {};
+          preserved.provider = "local";
+          if (typeof preserved.fallback_local !== "boolean") {
+            preserved.fallback_local = true;
+          }
+          if (!Array.isArray(preserved.nodes)) {
+            preserved.nodes = [];
+          } else {
+            preserved.nodes = preserved.nodes.map((item) => {
+              if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+              const outNode = { ...item };
+              if (Boolean(outNode.has_token) && !String(outNode.token || "").trim()) {
+                outNode.token = REDACTED_SENTINEL;
+              }
+              delete outNode.has_token;
+              return outNode;
+            });
+          }
+          if (
+            !preserved.options ||
+            typeof preserved.options !== "object" ||
+            Array.isArray(preserved.options)
+          ) {
+            preserved.options = {};
+          } else {
+            if (
+              Boolean(preserved.options.has_token) &&
+              !String(preserved.options.token || "").trim()
+            ) {
+              preserved.options.token = REDACTED_SENTINEL;
+            }
+            delete preserved.options.has_token;
+          }
+          return preserved;
+        }
+        return {
           provider: "local",
           fallback_local: true,
           nodes: [],
           options: {},
-        }
-      : {
-          provider: providerVal,
-          fallback_local: getChecked("set-backend-fallback", curBe.fallback_local !== false),
-          nodes: nodesParsed,
-          options:
-            String(curBe.provider || "").trim().toLowerCase() === providerLow &&
-            !BUILTIN_REMOTE_PROVIDERS.has(providerLow) &&
-            curBe.options &&
-            typeof curBe.options === "object"
-              ? cloneJson(curBe.options)
-              : {},
         };
+      }
+      const fallbackDefault =
+        curBeOpts && typeof curBeOpts.fallback_local === "boolean"
+          ? curBeOpts.fallback_local
+          : curBe.fallback_local !== false;
+      const fallbackLocalVal = hasEl("set-backend-fallback")
+        ? getChecked("set-backend-fallback", fallbackDefault)
+        : fallbackDefault;
+      let preservedOpts = {};
+      if (String(curBe.provider || "").trim().toLowerCase() === providerLow && curBeOpts) {
+        preservedOpts = cloneJson(curBeOpts);
+        if (Boolean(preservedOpts.has_token) && !String(preservedOpts.token || "").trim()) {
+          preservedOpts.token = REDACTED_SENTINEL;
+        }
+        delete preservedOpts.has_token;
+        if (
+          typeof preservedOpts.fallback_local === "boolean" &&
+          preservedOpts.fallback_local !== fallbackLocalVal
+        ) {
+          delete preservedOpts.fallback_local;
+        }
+      }
+      return {
+        provider: providerVal,
+        fallback_local: fallbackLocalVal,
+        nodes: nodesParsed,
+        options: preservedOpts,
+      };
+    })();
 
     if (btn) btn.disabled = true;
     if (outEl) {
@@ -21938,6 +22201,7 @@
       saveFleetModal,
       isSettingsRemoteOnly,
       syncLocalOnlyControlsVisibility,
+      testBackendHealth,
       saveWizardStep1Backend,
       buildWizardBackendPayload,
       renderReloadImpact,

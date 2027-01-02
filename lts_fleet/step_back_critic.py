@@ -1,7 +1,9 @@
 """Stateless zero-tool Blind Step-Back Critic for LeftToSolve Fleet."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import math
 import os
 import random
 import re
@@ -16,6 +18,7 @@ from .config import (
     atomic_write_text,
     file_lock,
     is_link_or_junction,
+    reject_json_constant,
 )
 from .events import log_event, publish_bus_event, utc_now_iso
 from .resources import hidden_subprocess_kwargs
@@ -24,6 +27,8 @@ VERDICT_FILENAME = "step_back_verdict.json"
 HISTORY_FILENAME = "step_back_history.jsonl"
 CRITIC_LOCK_FILENAME = ".step_back_critic.lock"
 FAILURE_FILENAME = "step_back_failure.json"
+FEEDBACK_STATE_FILENAME = "step_back_feedback_state.json"
+FEEDBACK_LOCK_FILENAME = ".step_back_feedback.lock"
 
 TRIGGER_BUNDLES = 50
 TRIGGER_RESCUES = 100
@@ -61,6 +66,10 @@ _SCRUB_RE = re.compile(
 _ROOT_FROM_ID_RE = re.compile(r"\.R\d+.*$")
 _PARENT_FROM_ID_RE = re.compile(r"\.H\d+(?:\.R\d+.*)?$")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+_LEAN_DECL_LINE_RE = re.compile(
+    r"^\s*(?:(?:private|protected|noncomputable|local|scoped|unsafe|partial)\s+)*"
+    r"(?:theorem|lemma|def|abbrev|structure|class|instance|axiom|inductive)\b"
+)
 
 
 def _verdict_path(cfg: FleetConfig) -> Path:
@@ -79,12 +88,91 @@ def _failure_path(cfg: FleetConfig) -> Path:
     return cfg.paths.claims_dir / FAILURE_FILENAME
 
 
+def _feedback_state_path(cfg: FleetConfig) -> Path:
+    return cfg.paths.claims_dir / FEEDBACK_STATE_FILENAME
+
+
+def _feedback_lock_path(cfg: FleetConfig) -> Path:
+    return cfg.paths.claims_dir / FEEDBACK_LOCK_FILENAME
+
+
+def _parse_finite_epoch(raw: Any) -> float | None:
+    """Parse a positive finite epoch timestamp from a float/int or ISO-8601 UTC string."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if (math.isfinite(val) and val > 0.0) else None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        val = float(s)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    except ValueError:
+        pass
+    try:
+        iso = s[:-1] + "+00:00" if (s.endswith("Z") or s.endswith("z")) else s
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        val = dt.timestamp()
+        return val if (math.isfinite(val) and val > 0.0) else None
+    except ValueError:
+        return None
+
+
+def _bundle_epoch(obj: dict[str, Any], fallback_mtime: float) -> float:
+    """Extract bundle completion/handoff epoch, preferring `ts_epoch`/`handoff_utc` over `st_mtime`."""
+    for key in ("ts_epoch", "handoff_epoch", "verified_epoch", "handoff_utc", "ts"):
+        ep = _parse_finite_epoch(obj.get(key))
+        if ep is not None:
+            return ep
+    return float(fallback_mtime)
+
+
+def _rescue_created_epoch(obj: dict[str, Any], fallback_mtime: float) -> float:
+    """Extract rescue creation epoch strictly from `created_epoch`/`created_utc`, never `updated_epoch`."""
+    for key in ("created_epoch", "created_utc"):
+        ep = _parse_finite_epoch(obj.get(key))
+        if ep is not None:
+            return ep
+    return float(fallback_mtime)
+
+
+def _rescue_resolved_epoch(obj: dict[str, Any], fallback_mtime: float) -> float:
+    """Extract rescue resolution epoch strictly from `resolved_epoch`/`resolved_utc`, falling back to `st_mtime`."""
+    for key in ("resolved_epoch", "resolved_utc"):
+        ep = _parse_finite_epoch(obj.get(key))
+        if ep is not None:
+            return ep
+    return float(fallback_mtime)
+
+
 def _load_critic_failure_state(cfg: FleetConfig) -> dict[str, Any]:
     fp = _failure_path(cfg)
     if not fp.is_file() or is_link_or_junction(fp):
         return {}
     try:
-        obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+        obj = json.loads(
+            fp.read_text(encoding="utf-8", errors="replace"),
+            parse_constant=reject_json_constant,
+        )
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _load_feedback_state(cfg: FleetConfig) -> dict[str, Any]:
+    fp = _feedback_state_path(cfg)
+    if not fp.is_file() or is_link_or_junction(fp):
+        return {}
+    try:
+        obj = json.loads(
+            fp.read_text(encoding="utf-8", errors="replace"),
+            parse_constant=reject_json_constant,
+        )
         return obj if isinstance(obj, dict) else {}
     except Exception:
         return {}
@@ -126,11 +214,179 @@ def _clear_critic_failure(cfg: FleetConfig) -> None:
             pass
 
 
-def _anonymize_text(text: str, *, max_chars: int = 1200) -> str:
+def _truncate_utf8_bytes(text: str, max_bytes: int, *, suffix: str = "\n... [truncated]") -> str:
+    """Truncate `text` cleanly on a UTF-8 character boundary to at most `max_bytes` bytes."""
+    if max_bytes <= 0:
+        return ""
+    raw_b = text.encode("utf-8")
+    if len(raw_b) <= max_bytes:
+        return text
+    suf_b = suffix.encode("utf-8")
+    if max_bytes <= len(suf_b):
+        return raw_b[:max_bytes].decode("utf-8", errors="ignore")
+    keep = max_bytes - len(suf_b)
+    head = raw_b[:keep].decode("utf-8", errors="ignore").rstrip()
+    out = head + suffix
+    if len(out.encode("utf-8")) > max_bytes:
+        out = out.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+    return out
+
+
+def _tail_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Return a clean UTF-8 tail of `text` of at most `max_bytes` bytes."""
+    if max_bytes <= 0:
+        return ""
+    raw_b = text.encode("utf-8")
+    if len(raw_b) <= max_bytes:
+        return text
+    sliced = raw_b[-max_bytes:]
+    # Drop any leading UTF-8 continuation bytes (0b10xxxxxx)
+    idx = 0
+    while idx < len(sliced) and (sliced[idx] & 0xC0) == 0x80:
+        idx += 1
+    return sliced[idx:].decode("utf-8", errors="ignore").lstrip()
+
+
+def _anonymize_text(text: str, *, max_chars: int = 1200, max_bytes: int | None = None) -> str:
     cleaned = _SCRUB_RE.sub("[redacted]", str(text or ""))
+    if max_bytes is not None:
+        return _truncate_utf8_bytes(cleaned, max_bytes)
     if len(cleaned) > max_chars:
         return cleaned[: max_chars - 16].rstrip() + "\n... [truncated]"
     return cleaned
+
+
+def _anonymize_lean_snippet(text: str, *, max_bytes: int = 1200) -> str:
+    """Anonymize Lean source and fit strictly in `max_bytes` UTF-8 bytes, keeping head, key declarations, and tail."""
+    cleaned = _SCRUB_RE.sub("[redacted]", str(text or "")).strip()
+    if not cleaned or max_bytes <= 0:
+        return ""
+    if len(cleaned.encode("utf-8")) <= max_bytes:
+        return cleaned
+
+    if max_bytes < 260:
+        # Tight budget: preserve brief head + theorem/proof tail rather than imports alone.
+        sep = "\n-- ...\n"
+        sep_b = len(sep.encode("utf-8"))
+        if max_bytes <= sep_b + 32:
+            return _truncate_utf8_bytes(cleaned, max_bytes, suffix="...")
+        usable = max_bytes - sep_b
+        head_b = max(16, int(usable * 0.35))
+        tail_b = max(16, usable - head_b)
+        head_s = _truncate_utf8_bytes(cleaned, head_b, suffix="").rstrip()
+        tail_s = _tail_utf8_bytes(cleaned, tail_b).strip()
+        out = f"{head_s}{sep}{tail_s}" if (head_s and tail_s) else (tail_s or head_s)
+        if len(out.encode("utf-8")) > max_bytes:
+            return _truncate_utf8_bytes(out, max_bytes, suffix="...")
+        return out
+
+    lines = cleaned.splitlines()
+    decl_sep = "\n-- ... [key declarations] ...\n"
+    tail_sep = "\n-- ... [tail] ...\n"
+    overhead = len(decl_sep.encode("utf-8")) + len(tail_sep.encode("utf-8"))
+    usable = max(120, max_bytes - overhead)
+    head_budget = max(48, int(usable * 0.25))
+    decl_budget = max(64, int(usable * 0.35))
+    tail_budget = max(64, usable - head_budget - decl_budget)
+
+    # 1. Head lines (preserves upstream `-- corrects:` / header comments & module setup)
+    head_lines: list[str] = []
+    head_used = 0
+    head_end_idx = 0
+    for i, ln in enumerate(lines):
+        ln_b = len(ln.encode("utf-8")) + (1 if head_lines else 0)
+        if head_used + ln_b > head_budget:
+            if not head_lines:
+                head_lines.append(_truncate_utf8_bytes(ln, head_budget, suffix="..."))
+                head_used = len(head_lines[0].encode("utf-8"))
+                head_end_idx = i + 1
+            break
+        head_lines.append(ln)
+        head_used += ln_b
+        head_end_idx = i + 1
+
+    # 2. Tail lines (preserves main `theorem OMA.solution` and closing proof body)
+    tail_lines_rev: list[str] = []
+    tail_used = 0
+    tail_start_idx = len(lines)
+    for i in range(len(lines) - 1, head_end_idx - 1, -1):
+        ln = lines[i]
+        ln_b = len(ln.encode("utf-8")) + (1 if tail_lines_rev else 0)
+        if tail_used + ln_b > tail_budget:
+            if not tail_lines_rev:
+                tail_lines_rev.append(_tail_utf8_bytes(ln, tail_budget))
+                tail_used = len(tail_lines_rev[0].encode("utf-8"))
+                tail_start_idx = i
+            break
+        tail_lines_rev.append(ln)
+        tail_used += ln_b
+        tail_start_idx = i
+
+    # 3. Key declarations in the omitted middle (`def H1..Hk`, `lemma`, `theorem`, etc.)
+    decl_lines: list[str] = []
+    decl_used = 0
+    i = head_end_idx
+    while i < tail_start_idx:
+        ln = lines[i]
+        if _LEAN_DECL_LINE_RE.match(ln):
+            sig_parts = [ln]
+            sig_b = len(ln.encode("utf-8"))
+            j = i + 1
+            while (
+                j < tail_start_idx
+                and j <= i + 2
+                and ":=" not in sig_parts[-1]
+                and lines[j].strip()
+                and not _LEAN_DECL_LINE_RE.match(lines[j])
+                and sig_b + len(lines[j].encode("utf-8")) + 1 <= 220
+            ):
+                sig_parts.append(lines[j])
+                sig_b += len(lines[j].encode("utf-8")) + 1
+                j += 1
+            snippet = "\n".join(sig_parts)
+            add_b = len(snippet.encode("utf-8")) + (1 if decl_lines else 0)
+            if decl_used + add_b <= decl_budget:
+                decl_lines.append(snippet)
+                decl_used += add_b
+            else:
+                rem_d = decl_budget - decl_used - (1 if decl_lines else 0)
+                if rem_d >= 36:
+                    decl_lines.append(_truncate_utf8_bytes(snippet, rem_d, suffix="..."))
+                    decl_used = decl_budget
+                break
+            i = j
+            continue
+        i += 1
+
+    # Give leftover declaration budget back to expand the tail (shows more of the theorem proof!)
+    extra_tail = max(0, decl_budget - decl_used)
+    if not decl_lines:
+        extra_tail += len(decl_sep.encode("utf-8"))
+    if extra_tail > 20 and tail_start_idx > head_end_idx:
+        for k in range(tail_start_idx - 1, head_end_idx - 1, -1):
+            ln = lines[k]
+            ln_b = len(ln.encode("utf-8")) + (1 if tail_lines_rev else 0)
+            if ln_b > extra_tail:
+                break
+            tail_lines_rev.append(ln)
+            extra_tail -= ln_b
+            tail_start_idx = k
+
+    tail_lines = list(reversed(tail_lines_rev))
+    parts: list[str] = []
+    if head_lines:
+        parts.append("\n".join(head_lines))
+    if decl_lines:
+        parts.append(decl_sep.strip("\n") + "\n" + "\n".join(decl_lines))
+    if tail_lines:
+        if tail_start_idx > head_end_idx:
+            parts.append(tail_sep.strip("\n") + "\n" + "\n".join(tail_lines))
+        else:
+            parts.append("\n".join(tail_lines))
+    out = "\n".join(parts).strip()
+    if len(out.encode("utf-8")) > max_bytes:
+        return _truncate_utf8_bytes(out, max_bytes, suffix="\n... [truncated]")
+    return out
 
 
 def _worker_to_harness(cfg: FleetConfig, raw_worker: str) -> str:
@@ -145,8 +401,8 @@ def _worker_to_harness(cfg: FleetConfig, raw_worker: str) -> str:
         return ""
 
 
-def _count_totals(cfg: FleetConfig) -> tuple[int, int]:
-    """Return `(done_bundles_total, rescues_created_total)` cleanly without mutating state."""
+def _count_live_totals(cfg: FleetConfig) -> tuple[int, int]:
+    """Count live `.json` files on disk in `handoff/done` and `claims/rescue{,/closed}`."""
     done_dir = cfg.paths.handoff_done
     done_n = 0
     if done_dir.is_dir() and not is_link_or_junction(done_dir):
@@ -167,6 +423,15 @@ def _count_totals(cfg: FleetConfig) -> tuple[int, int]:
     return done_n, rescues_n
 
 
+def _count_totals(cfg: FleetConfig) -> tuple[int, int]:
+    """Return monotonic `(done_bundles_total, rescues_created_total)` floored by live files and state."""
+    from . import overseer
+
+    done_n, rescues_n = _count_live_totals(cfg)
+    counters = overseer.get_critic_counters(cfg, live_bundles=done_n, live_rescues=rescues_n)
+    return int(counters["bundles_completed_total"]), int(counters["rescues_created_total"])
+
+
 def evaluate_critic_trigger(
     cfg: FleetConfig,
     *,
@@ -178,20 +443,35 @@ def evaluate_critic_trigger(
     force: bool = False,
 ) -> dict[str, Any]:
     """Evaluate whether a Blind Step-Back Critic run is due."""
-    if total_bundles is None or total_rescues_created is None:
-        tb, tr = _count_totals(cfg)
-        if total_bundles is None:
-            total_bundles = tb
-        if total_rescues_created is None:
-            total_rescues_created = tr
+    from . import overseer
 
     last_ep = float(state.get("last_step_back_epoch") or 0.0)
     last_b = int(state.get("last_step_back_bundles") or 0)
     last_r = int(state.get("last_step_back_rescues") or 0)
+
+    if total_bundles is None or total_rescues_created is None:
+        tb, tr = _count_totals(cfg)
+        counters = overseer.get_critic_counters(cfg, live_bundles=tb, live_rescues=tr)
+        if total_bundles is None:
+            total_bundles = max(
+                int(counters["bundles_completed_total"]),
+                int(state.get("bundles_completed_total") or 0),
+                last_b,
+            )
+        if total_rescues_created is None:
+            total_rescues_created = max(
+                int(counters["rescues_created_total"]),
+                int(state.get("rescues_created_total") or 0),
+                last_r,
+            )
+
     delta_b = max(0, int(total_bundles) - last_b)
     delta_r = max(0, int(total_rescues_created) - last_r)
     if active_since_last_sec is None:
-        active_sec = max(0.0, float(now) - last_ep) if last_ep > 0.0 else 0.0
+        if last_ep > 0.0:
+            active_sec = max(0.0, float(overseer.active_seconds_since(cfg, last_ep, now=float(now))))
+        else:
+            active_sec = 0.0
     else:
         active_sec = max(0.0, float(active_since_last_sec))
 
@@ -247,7 +527,7 @@ def evaluate_critic_trigger(
     }
 
 
-def _read_lean_snippet(cfg: FleetConfig, rel_path: str, *, worker_raw: str = "", max_chars: int = 1800) -> str:
+def _read_lean_raw(cfg: FleetConfig, rel_path: str, *, worker_raw: str = "") -> str:
     cands: list[Path] = [cfg.paths.oma_root / rel_path]
     w = str(worker_raw or "").strip().lower()
     if w.startswith("solver-"):
@@ -265,25 +545,54 @@ def _read_lean_snippet(cfg: FleetConfig, rel_path: str, *, worker_raw: str = "",
     for cand in cands:
         if cand.is_file() and not is_link_or_junction(cand):
             try:
-                return _anonymize_text(cand.read_text(encoding="utf-8", errors="replace"), max_chars=max_chars)
+                return cand.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
     return ""
 
 
-def _read_parent_statement(cfg: FleetConfig, pid: str, *, worker_raw: str = "", max_chars: int = 1100) -> str:
+def _read_lean_snippet(
+    cfg: FleetConfig,
+    rel_path: str,
+    *,
+    worker_raw: str = "",
+    max_chars: int = 1800,
+    max_bytes: int | None = None,
+) -> str:
+    raw = _read_lean_raw(cfg, rel_path, worker_raw=worker_raw)
+    if not raw:
+        return ""
+    if max_bytes is not None:
+        return _anonymize_lean_snippet(raw, max_bytes=max_bytes)
+    return _anonymize_lean_snippet(raw, max_bytes=max_chars)
+
+
+def _read_parent_statement_with_kind(
+    cfg: FleetConfig,
+    pid: str,
+    *,
+    worker_raw: str = "",
+) -> tuple[str, bool]:
+    """Return `(raw_text, is_upstream_statement)` for `pid`."""
     root_id = _ROOT_FROM_ID_RE.sub("", pid)
-    rels: list[str] = []
+    rels: list[tuple[str, bool]] = []
     m_parent = re.match(r"^(.*\.R\d+)\.H\d+", pid)
     if m_parent:
-        rels.append(f"reductions/{m_parent.group(1)}.lean")
+        rels.append((f"reductions/{m_parent.group(1)}.lean", False))
     if root_id:
-        rels.append(f"statements/{root_id}.lean")
-    for rel in rels:
-        snip = _read_lean_snippet(cfg, rel, worker_raw=worker_raw, max_chars=max_chars)
-        if snip:
-            return snip
-    return "(statement file not found locally)"
+        rels.append((f"statements/{root_id}.lean", True))
+    for rel, is_upstream in rels:
+        raw = _read_lean_raw(cfg, rel, worker_raw=worker_raw)
+        if raw:
+            return raw, is_upstream
+    return "(statement file not found locally)", not bool(m_parent)
+
+
+def _read_parent_statement(cfg: FleetConfig, pid: str, *, worker_raw: str = "", max_chars: int = 1100) -> str:
+    raw, _is_up = _read_parent_statement_with_kind(cfg, pid, worker_raw=worker_raw)
+    if raw == "(statement file not found locally)":
+        return raw
+    return _anonymize_lean_snippet(raw, max_bytes=max_chars)
 
 
 def _classify_done_bundle(cfg: FleetConfig, obj: dict[str, Any]) -> tuple[str, str, list[str], list[str], int, list[str]]:
@@ -307,7 +616,7 @@ def _classify_done_bundle(cfg: FleetConfig, obj: dict[str, Any]) -> tuple[str, s
         txt = ""
         if kind == "reduction":
             reds.append(pid)
-            txt = _read_lean_snippet(cfg, f"reductions/{pid}.lean", worker_raw=solver_raw, max_chars=24000)
+            txt = _read_lean_raw(cfg, f"reductions/{pid}.lean", worker_raw=solver_raw)[:24000]
         txt_items.append((pid, kind, txt))
 
     depth = max((len(re.findall(r"\.R\d+", p)) for p in item_ids), default=0)
@@ -327,7 +636,233 @@ def _classify_done_bundle(cfg: FleetConfig, obj: dict[str, Any]) -> tuple[str, s
     if unclosed:
         uh_desc = [f"{rid}: {', '.join(ms)}" for rid, ms in unclosed]
         return "unclosed", "unclosed_reductions", item_ids, reds, depth, uh_desc
+
+    # If `is_unclosed_partial` is unset and any reduction's `.lean` source is unavailable locally,
+    # never assume it is closed: classify it into the `"unknown"` stratum.
+    if any(kind == "reduction" and not txt.strip() for _pid, kind, txt in txt_items):
+        return "unknown", "unknown_reductions", item_ids, reds, depth, []
+
     return "closed", "closed_leaves_and_subtrees", item_ids, reds, depth, []
+
+
+def _allocate_stratum_quotas(
+    active_strata: list[tuple[str, list[dict[str, Any]]]],
+    max_bundles: int,
+) -> dict[str, int]:
+    """Allocate `max_bundles` across non-empty bundle strata without hiding any non-empty stratum."""
+    if max_bundles <= 0 or not active_strata:
+        return {}
+    total_avail = sum(len(pool) for _, pool in active_strata)
+    target = min(max_bundles, total_avail)
+    if len(active_strata) == 1:
+        name, pool = active_strata[0]
+        return {name: min(target, len(pool))}
+
+    quotas: dict[str, int] = {}
+    min_floor = 2 if (len(active_strata) == 2 and target >= 4) else 1
+    for name, pool in active_strata:
+        raw_share = round(target * (len(pool) / total_avail))
+        quotas[name] = max(min(len(pool), min_floor), min(len(pool), raw_share))
+
+    # Trim down to `target` while keeping every non-empty stratum >= min(len(pool), 1)
+    while sum(quotas.values()) > target:
+        reducible = [
+            (quotas[name], name)
+            for name, pool in active_strata
+            if quotas[name] > min(len(pool), 1)
+        ]
+        if not reducible:
+            break
+        reducible.sort(reverse=True)
+        quotas[reducible[0][1]] -= 1
+
+    # Top up to `target` from strata with remaining items
+    while sum(quotas.values()) < target:
+        growable = [
+            (len(pool) - quotas[name], name)
+            for name, pool in active_strata
+            if quotas[name] < len(pool)
+        ]
+        if not growable:
+            break
+        growable.sort(reverse=True)
+        quotas[growable[0][1]] += 1
+    return quotas
+
+
+def _render_fenced_sections(
+    header_text: str,
+    sections: list[tuple[str, str, float, bool]],
+    *,
+    max_block_bytes: int,
+) -> str:
+    """Render `header_text` + weighted fenced/plain sections strictly within `max_block_bytes` UTF-8 bytes.
+
+    Each entry in `sections` is `(label, raw_text, weight, is_lean_fence)`.
+    """
+    if max_block_bytes <= 0:
+        return ""
+    hdr_b = len(header_text.encode("utf-8"))
+    if hdr_b >= max_block_bytes:
+        return ""
+
+    remaining = max_block_bytes - hdr_b
+    active: list[tuple[str, str, float, bool, int]] = []
+    for label, raw_txt, weight, is_lean in sections:
+        if not raw_txt:
+            continue
+        wrap_b = len((f"\n{label}\n```lean\n\n```" if is_lean else f"\n{label} ").encode("utf-8"))
+        active.append((label, raw_txt, weight, is_lean, wrap_b))
+
+    # Drop trailing lower-priority sections if wrappers + minimum code exceed `remaining`.
+    min_code_bytes = 28
+    while active and sum(w_b + min_code_bytes for *_, w_b in active) > remaining:
+        active.pop()
+    if not active:
+        return ""
+
+    rendered_parts: list[str] = [header_text]
+    used_bytes = hdr_b
+    total_w = sum(w for _, _, w, _, _ in active) or 1.0
+    rem_w = total_w
+
+    for idx, (label, raw_txt, weight, is_lean, wrap_b) in enumerate(active):
+        future_min = sum(w_b + min_code_bytes for *_, w_b in active[idx + 1 :])
+        max_here = (max_block_bytes - used_bytes) - future_min - wrap_b
+        if max_here < min_code_bytes:
+            rem_w = max(1e-9, rem_w - weight)
+            continue
+        rem_code_pool = max(
+            min_code_bytes,
+            (max_block_bytes - used_bytes) - sum(w_b for *_, w_b in active[idx:]),
+        )
+        share = int(round(rem_code_pool * (weight / max(1e-9, rem_w))))
+        code_budget = max(min_code_bytes, min(max_here, share))
+        if idx == len(active) - 1:
+            code_budget = max_here
+        if is_lean:
+            snip = _anonymize_lean_snippet(raw_txt, max_bytes=code_budget)
+            sec_txt = f"{label}\n```lean\n{snip}\n```" if snip else ""
+        else:
+            snip = _anonymize_text(raw_txt, max_bytes=code_budget)
+            sec_txt = f"{label} {snip}" if snip else ""
+        if sec_txt:
+            sec_b = len(("\n" + sec_txt).encode("utf-8"))
+            if used_bytes + sec_b <= max_block_bytes:
+                rendered_parts.append(sec_txt)
+                used_bytes += sec_b
+        rem_w = max(1e-9, rem_w - weight)
+
+    if len(rendered_parts) <= 1:
+        return ""
+    block = "\n".join(rendered_parts)
+    if len(block.encode("utf-8")) > max_block_bytes:
+        return ""
+    return block
+
+
+def _render_bundle_block(
+    cfg: FleetConfig,
+    bid: str,
+    rec: dict[str, Any],
+    *,
+    max_block_bytes: int,
+) -> str:
+    """Render one anonymized submission block strictly within `max_block_bytes` UTF-8 bytes."""
+    primary_id = rec["item_ids"][0]
+    has_red = bool(rec["reds"])
+    proof_ids = [p for p in rec["item_ids"] if p not in rec["reds"]]
+    kind_desc = "reduction+proofs" if (has_red and proof_ids) else ("reduction" if has_red else "proof")
+    hdr_lines = [f"### {bid} (kind={kind_desc}, depth={rec['depth']}, files={len(rec['item_ids'])})"]
+    if rec["unclosed_desc"] and max_block_bytes >= 260:
+        uh_cap = max(48, min(220, max_block_bytes // 6))
+        uh_str = _truncate_utf8_bytes("; ".join(rec["unclosed_desc"]), uh_cap, suffix="...")
+        hdr_lines.append(f"Hypotheses without proof files in this bundle: {uh_str}")
+    hdr_text = "\n".join(hdr_lines)
+
+    stmt_raw, stmt_is_upstream = _read_parent_statement_with_kind(
+        cfg, primary_id, worker_raw=rec["solver_raw"]
+    )
+    stmt_label = (
+        "Frozen upstream target statement (immutable, read-only):"
+        if stmt_is_upstream
+        else "Parent reduction context (from reductions/):"
+    )
+
+    sections: list[tuple[str, str, float, bool]] = [(stmt_label, stmt_raw, 0.30, True)]
+
+    if rec["reds"]:
+        r_raw = _read_lean_raw(cfg, f"reductions/{rec['reds'][0]}.lean", worker_raw=rec["solver_raw"])
+        if r_raw:
+            sections.append(("Submitted reduction:", r_raw, 0.40, True))
+
+    if proof_ids:
+        proof_raws: list[tuple[str, str]] = []
+        for pid in proof_ids[:3]:
+            p_raw = _read_lean_raw(cfg, f"proofs/{pid}.lean", worker_raw=rec["solver_raw"])
+            if p_raw:
+                proof_raws.append((pid, p_raw))
+        if proof_raws:
+            first_label = (
+                f"Submitted proof ({len(proof_ids)} proof file(s) in bundle; file 1):"
+                if len(proof_ids) > 1
+                else "Submitted proof:"
+            )
+            if len(proof_raws) == 1 or max_block_bytes < 700:
+                sections.append((first_label, proof_raws[0][1], 0.35, True))
+            else:
+                sections.append((first_label, proof_raws[0][1], 0.22, True))
+                extra_w = 0.16 / (len(proof_raws) - 1)
+                for p_idx, (_pid, p_raw) in enumerate(proof_raws[1:], start=2):
+                    sections.append((f"Additional proof in bundle (file {p_idx}):", p_raw, extra_w, True))
+
+    return _render_fenced_sections(hdr_text, sections, max_block_bytes=max_block_bytes)
+
+
+def _render_rescue_block(
+    cfg: FleetConfig,
+    rid: str,
+    obj: dict[str, Any],
+    rescue_dir: Path,
+    *,
+    max_block_bytes: int,
+) -> tuple[str, dict[str, Any]]:
+    """Render one anonymized rescue checkpoint block strictly within `max_block_bytes` UTF-8 bytes."""
+    pid = str(obj.get("problem_id") or obj.get("problem") or "")
+    depth = len(re.findall(r"\.R\d+", pid))
+    helpers = (
+        int(((obj.get("analysis") or {}).get("proven_helper_count")) or 0)
+        if isinstance(obj.get("analysis"), dict)
+        else 0
+    )
+    meta = {"problem": pid, "depth": depth, "proven_helpers": helpers}
+    hdr_text = f"### {rid} (depth={depth}, proven_helpers={helpers})"
+
+    stmt_raw, stmt_is_upstream = _read_parent_statement_with_kind(cfg, pid)
+    stmt_label = (
+        "Frozen upstream target statement (immutable, read-only):"
+        if stmt_is_upstream
+        else "Parent reduction context (from reductions/):"
+    )
+    notes_raw = str(obj.get("attempted_notes") or "").strip()
+    lean_raw = ""
+    lean_name = str(obj.get("lean_file") or f"{pid}.lean").strip()
+    if lean_name and Path(lean_name).name == lean_name:
+        lp = rescue_dir / lean_name
+        if lp.is_file() and not is_link_or_junction(lp):
+            try:
+                lean_raw = lp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                lean_raw = ""
+
+    sections: list[tuple[str, str, float, bool]] = [(stmt_label, stmt_raw, 0.35, True)]
+    if lean_raw:
+        sections.append(("Saved Lean helper:", lean_raw, 0.40, True))
+    if notes_raw:
+        sections.append(("Notes:", notes_raw, 0.25, False))
+
+    blk = _render_fenced_sections(hdr_text, sections, max_block_bytes=max_block_bytes)
+    return blk, meta
 
 
 def build_blind_evidence_packet(
@@ -342,8 +877,7 @@ def build_blind_evidence_packet(
     """Build a strictly anonymized math-only evidence packet + internal Python weighting metadata."""
     rng = random.Random(rng_seed)
     done_dir = cfg.paths.handoff_done
-    candidates: list[tuple[float, dict[str, Any]]] = []
-    all_recent: list[tuple[float, dict[str, Any]]] = []
+    candidates: list[tuple[float, str, dict[str, Any]]] = []
     if done_dir.is_dir() and not is_link_or_junction(done_dir):
         entries: list[tuple[float, Path]] = []
         try:
@@ -360,32 +894,41 @@ def build_blind_evidence_packet(
             entries = []
         entries.sort(key=lambda pair: pair[0], reverse=True)
         for idx, (mt, fp) in enumerate(entries):
-            if since_epoch > 0.0 and mt < since_epoch and len(all_recent) >= 30:
-                break
             if since_epoch <= 0.0 and idx >= 80:
                 break
+            if since_epoch > 0.0 and idx >= 200 and mt < (since_epoch - 86400.0):
+                break
+            if is_link_or_junction(fp):
+                continue
             try:
-                obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                obj = json.loads(
+                    fp.read_text(encoding="utf-8", errors="replace"),
+                    parse_constant=reject_json_constant,
+                )
             except Exception:
                 continue
             if not isinstance(obj, dict):
                 continue
-            if len(all_recent) < 30:
-                all_recent.append((mt, obj))
-            if mt >= since_epoch:
-                candidates.append((mt, obj))
+            ep = _bundle_epoch(obj, mt)
+            if since_epoch <= 0.0 or ep >= since_epoch:
+                candidates.append((ep, fp.name, obj))
 
-    if len(candidates) < 3:
-        candidates = all_recent
+    candidates.sort(key=lambda triple: (triple[0], triple[1]), reverse=True)
+    if since_epoch <= 0.0 and len(candidates) > 80:
+        candidates = candidates[:80]
+
+    bundle_sample_small = len(candidates) < 3
 
     closed_roots = 0
     closed_leaves_and_subtrees = 0
     unclosed_reductions = 0
+    unknown_reductions = 0
     closed_pool: list[dict[str, Any]] = []
     unclosed_pool: list[dict[str, Any]] = []
+    unknown_pool: list[dict[str, Any]] = []
     harness_counts: dict[str, int] = {}
 
-    for _mt, obj in candidates:
+    for _ep, _fname, obj in candidates:
         stratum, bucket, item_ids, reds, depth, uh_desc = _classify_done_bundle(cfg, obj)
         if not item_ids:
             continue
@@ -408,84 +951,62 @@ def build_blind_evidence_packet(
         elif bucket == "closed_leaves_and_subtrees":
             closed_leaves_and_subtrees += 1
             closed_pool.append(rec)
-        else:
+        elif bucket == "unclosed_reductions":
             unclosed_reductions += 1
             unclosed_pool.append(rec)
+        else:
+            unknown_reductions += 1
+            unknown_pool.append(rec)
 
-    window_bundles_total = closed_roots + closed_leaves_and_subtrees + unclosed_reductions
+    window_bundles_total = closed_roots + closed_leaves_and_subtrees + unclosed_reductions + unknown_reductions
     rng.shuffle(closed_pool)
     rng.shuffle(unclosed_pool)
+    rng.shuffle(unknown_pool)
 
-    # Stratified sample across closed vs unclosed (never hides a non-empty stratum)
-    sampled: list[dict[str, Any]] = []
-    if max_bundles > 0 and window_bundles_total > 0:
-        if closed_pool and unclosed_pool:
-            n_cl = round(max_bundles * (len(closed_pool) / window_bundles_total))
-            if max_bundles >= 4:
-                n_cl = max(2, min(max_bundles - 2, n_cl))
-            else:
-                n_cl = max(1, min(max_bundles - 1, n_cl))
-            n_un = max_bundles - n_cl
-            sampled = closed_pool[:n_cl] + unclosed_pool[:n_un]
-            # Top up if one stratum was smaller than its allocation
-            rem = max_bundles - len(sampled)
-            if rem > 0:
-                extra = closed_pool[n_cl:] + unclosed_pool[n_un:]
-                sampled.extend(extra[:rem])
-        else:
-            sampled = (closed_pool + unclosed_pool)[:max_bundles]
+    active_b_strata = [
+        (name, pool)
+        for name, pool in (
+            ("closed", closed_pool),
+            ("unclosed", unclosed_pool),
+            ("unknown", unknown_pool),
+        )
+        if pool
+    ]
+    quotas = _allocate_stratum_quotas(active_b_strata, max(0, max_bundles))
+    sel_closed = closed_pool[: quotas.get("closed", 0)]
+    sel_unclosed = unclosed_pool[: quotas.get("unclosed", 0)]
+    sel_unknown = unknown_pool[: quotas.get("unknown", 0)]
 
-    bundle_meta: dict[str, dict[str, Any]] = {}
-    bundle_blocks: list[str] = []
-    for idx, rec in enumerate(sampled, start=1):
-        bid = f"B{idx}"
-        primary_id = rec["item_ids"][0]
-        bundle_meta[bid] = {
-            "stratum": rec["stratum"],
-            "bucket": rec["bucket"],
-            "problem": primary_id,
-            "depth": rec["depth"],
-            "items_count": len(rec["item_ids"]),
-        }
-        stmt = _read_parent_statement(cfg, primary_id, worker_raw=rec["solver_raw"], max_chars=700)
-        parts = [
-            f"### {bid} (depth={rec['depth']}, status={'UNCLOSED_REDUCTION' if rec['stratum'] == 'unclosed' else 'CLOSED'}, files={len(rec['item_ids'])})"
-        ]
-        if rec["unclosed_desc"]:
-            parts.append(f"Unproved hypotheses: {'; '.join(rec['unclosed_desc'])}")
-        parts.append(f"Parent statement:\n```lean\n{stmt}\n```")
-        if rec["reds"]:
-            r_code = _read_lean_snippet(cfg, f"reductions/{rec['reds'][0]}.lean", worker_raw=rec["solver_raw"], max_chars=1200)
-            if r_code:
-                parts.append(f"Submitted reduction:\n```lean\n{r_code}\n```")
-        proof_ids = [p for p in rec["item_ids"] if p not in rec["reds"]]
-        if proof_ids:
-            p_code = _read_lean_snippet(cfg, f"proofs/{proof_ids[0]}.lean", worker_raw=rec["solver_raw"], max_chars=900)
-            if p_code:
-                parts.append(f"Submitted proof ({len(proof_ids)} proof file(s) in bundle; showing first):\n```lean\n{p_code}\n```")
-        bundle_blocks.append("\n".join(parts))
-
-    # Rescues scan & sample
+    # Rescues scan & full-pool stratified sample (newest vs oldest halves across ALL open rescues)
     rescue_dir = cfg.paths.claims_dir / "rescue"
     closed_rescue_dir = rescue_dir / "closed"
-    open_rescues: list[tuple[float, dict[str, Any]]] = []
+    open_rescues: list[tuple[float, str, dict[str, Any]]] = []
     rescues_created = 0
     rescues_closed = 0
+    rescues_abandoned = 0
     if rescue_dir.is_dir() and not is_link_or_junction(rescue_dir):
         try:
             with os.scandir(rescue_dir) as it:
                 for e in it:
                     if not e.name.endswith(".json"):
                         continue
+                    fp = Path(e.path)
+                    if is_link_or_junction(fp):
+                        continue
                     try:
-                        obj = json.loads(Path(e.path).read_text(encoding="utf-8", errors="replace"))
+                        st_mt = float(e.stat(follow_symlinks=False).st_mtime)
+                        obj = json.loads(
+                            fp.read_text(encoding="utf-8", errors="replace"),
+                            parse_constant=reject_json_constant,
+                        )
                     except Exception:
                         continue
                     if not isinstance(obj, dict):
                         continue
-                    upd = float(obj.get("updated_epoch") or obj.get("created_epoch") or e.stat(follow_symlinks=False).st_mtime)
-                    open_rescues.append((upd, obj))
-                    if since_epoch <= 0.0 or upd >= since_epoch:
+                    created_ep = _rescue_created_epoch(obj, st_mt)
+                    pid_sort = str(obj.get("problem_id") or obj.get("problem") or e.name)
+                    open_rescues.append((created_ep, pid_sort, obj))
+                    if since_epoch <= 0.0 or created_ep >= since_epoch:
                         rescues_created += 1
         except OSError:
             pass
@@ -495,54 +1016,69 @@ def build_blind_evidence_packet(
                 for e in it:
                     if not e.name.endswith(".json"):
                         continue
+                    fp = Path(e.path)
+                    if is_link_or_junction(fp):
+                        continue
                     try:
-                        obj = json.loads(Path(e.path).read_text(encoding="utf-8", errors="replace"))
+                        st_mt = float(e.stat(follow_symlinks=False).st_mtime)
+                        obj = json.loads(
+                            fp.read_text(encoding="utf-8", errors="replace"),
+                            parse_constant=reject_json_constant,
+                        )
                     except Exception:
                         continue
                     if not isinstance(obj, dict):
                         continue
-                    res_ep = float(obj.get("resolved_epoch") or obj.get("updated_epoch") or e.stat(follow_symlinks=False).st_mtime)
-                    if since_epoch <= 0.0 or res_ep >= since_epoch:
-                        rescues_created += 1
-                        if str(obj.get("status") or "").strip().lower() == "solved":
+                    r_status = str(obj.get("status") or "").strip().lower()
+                    res_ep = _rescue_resolved_epoch(obj, st_mt)
+                    created_ep_opt = (
+                        _parse_finite_epoch(obj.get("created_epoch"))
+                        or _parse_finite_epoch(obj.get("created_utc"))
+                    )
+                    if r_status == "solved":
+                        if since_epoch <= 0.0 or res_ep >= since_epoch:
                             rescues_closed += 1
+                        if (
+                            (created_ep_opt is not None and (since_epoch <= 0.0 or created_ep_opt >= since_epoch))
+                            or (created_ep_opt is None and since_epoch <= 0.0)
+                        ):
+                            rescues_created += 1
+                    elif r_status == "abandoned":
+                        # Never count closed/ abandonments as newly created rescues.
+                        if since_epoch <= 0.0 or res_ep >= since_epoch:
+                            rescues_abandoned += 1
         except OSError:
             pass
 
     open_rescues_total = len(open_rescues)
-    open_rescues.sort(key=lambda pair: pair[0], reverse=True)
-    rescue_pool = [obj for _mt, obj in open_rescues[:30]]
-    rng.shuffle(rescue_pool)
-    sampled_rescues = rescue_pool[: max(0, max_rescues)]
-
-    rescue_meta: dict[str, dict[str, Any]] = {}
-    rescue_blocks: list[str] = []
-    for idx, obj in enumerate(sampled_rescues, start=1):
-        rid = f"R{idx}"
-        pid = str(obj.get("problem_id") or obj.get("problem") or "")
-        depth = len(re.findall(r"\.R\d+", pid))
-        helpers = int(((obj.get("analysis") or {}).get("proven_helper_count")) or 0) if isinstance(obj.get("analysis"), dict) else 0
-        rescue_meta[rid] = {"problem": pid, "depth": depth, "proven_helpers": helpers}
-        stmt = _read_parent_statement(cfg, pid, max_chars=700)
-        notes = _anonymize_text(str(obj.get("attempted_notes") or ""), max_chars=500)
-        lean_snip = ""
-        lean_name = str(obj.get("lean_file") or f"{pid}.lean").strip()
-        if Path(lean_name).name == lean_name:
-            lp = rescue_dir / lean_name
-            if lp.is_file() and not is_link_or_junction(lp):
-                try:
-                    lean_snip = _anonymize_text(lp.read_text(encoding="utf-8", errors="replace"), max_chars=700)
-                except OSError:
-                    lean_snip = ""
-        rparts = [
-            f"### {rid} (depth={depth}, proven_helpers={helpers})",
-            f"Target statement:\n```lean\n{stmt}\n```",
-        ]
-        if notes:
-            rparts.append(f"Notes: {notes}")
-        if lean_snip:
-            rparts.append(f"Saved Lean helper:\n```lean\n{lean_snip}\n```")
-        rescue_blocks.append("\n".join(rparts))
+    open_rescues.sort(key=lambda triple: (triple[0], triple[1]), reverse=True)
+    sel_rescues: list[dict[str, Any]] = []
+    target_r = max(0, max_rescues)
+    if target_r > 0 and open_rescues:
+        if len(open_rescues) <= target_r:
+            # Interleave newest & oldest ends
+            lo, hi = 0, len(open_rescues) - 1
+            while lo <= hi and len(sel_rescues) < target_r:
+                sel_rescues.append(open_rescues[lo][2])
+                if lo != hi and len(sel_rescues) < target_r:
+                    sel_rescues.append(open_rescues[hi][2])
+                lo += 1
+                hi -= 1
+        else:
+            mid = len(open_rescues) // 2
+            newest_half = [obj for _ep, _p, obj in open_rescues[:mid]]
+            oldest_half = [obj for _ep, _p, obj in open_rescues[mid:]]
+            rng.shuffle(newest_half)
+            rng.shuffle(oldest_half)
+            ni = 0
+            oi = 0
+            while len(sel_rescues) < target_r and (ni < len(newest_half) or oi < len(oldest_half)):
+                if ni < len(newest_half) and len(sel_rescues) < target_r:
+                    sel_rescues.append(newest_half[ni])
+                    ni += 1
+                if oi < len(oldest_half) and len(sel_rescues) < target_r:
+                    sel_rescues.append(oldest_half[oi])
+                    oi += 1
 
     majority_harness = ""
     if harness_counts:
@@ -553,25 +1089,23 @@ def build_blind_evidence_packet(
         "closed_roots": closed_roots,
         "closed_leaves_and_subtrees": closed_leaves_and_subtrees,
         "unclosed_reductions": unclosed_reductions,
+        "unknown_reductions": unknown_reductions,
+        "bundle_sample_small": bundle_sample_small,
         "rescues_created": rescues_created,
         "rescues_closed": rescues_closed,
+        "rescues_abandoned": rescues_abandoned,
         "open_rescues_total": open_rescues_total,
     }
 
     preamble = (
-        "You are an independent, blind mathematical quality critic.\n"
-        "You have NO tools and NO fleet throughput, points, worker, or model metadata.\n"
-        "Evaluate ONLY whether each sampled Lean submission and saved rescue makes real mathematical "
-        "progress toward closing actual problems — versus lateral textbook setup, over-strong/suspect "
-        "unproved hypotheses, or dead-end open-wall parking.\n\n"
+        "You are an independent, blind mathematical quality critic (no tools, no throughput/points/worker/model metadata).\n"
+        "Judge ONLY real mathematical progress toward closing actual problems vs. lateral setup, suspect unproved hypotheses, or open-wall parking.\n\n"
+        "## Frozen Upstream Statements vs. Submissions\n"
+        "- Every `statements/<id>.lean` — INCLUDING `-c2`/`-c3` corrected editions with `-- corrects: <base>` or `Partial answer:` — is an immutable, maintainer-merged upstream LeftToSolve statement that solvers CANNOT author, weaken, or edit; the fleet submits ONLY `proofs/` and `reductions/`.\n"
+        "- A complete, hypothesis-free root proof of an upstream `statements/<id>.lean` (including `-c2`/`-c3`) is genuine `CLOSED_PROGRESS` — NEVER penalize a submission for upstream statement scope, `Partial answer:` prose, or `-- corrects:`.\n"
+        "- Mark `LATERAL_SETUP` or `DEAD_END_OR_SUSPECT_H` ONLY for defects authored in the submission: unclosed partial reductions leaving the hard core open, vacuous 1-line leaf re-exports (`H1_holds` wrappers), suspect/over-strong unproved `Hk`, or open-wall rescue parking.\n\n"
         "## Raw Window Structural Mix\n"
         f"{json.dumps(window_mix, indent=2)}\n\n"
-    )
-    body = (
-        "## Sampled Submissions\n"
-        + ("\n\n".join(bundle_blocks) if bundle_blocks else "(none)")
-        + "\n\n## Sampled Open Rescue Checkpoints\n"
-        + ("\n\n".join(rescue_blocks) if rescue_blocks else "(none)")
     )
     footer = (
         "\n\n## Output Format (STRICT JSON ONLY, no prose outside JSON)\n"
@@ -584,17 +1118,119 @@ def build_blind_evidence_packet(
         '  "recommended_adjustments": ["1-3 concrete adjustments"]\n'
         "}\n"
     )
-    preamble_b = preamble.encode("utf-8")
-    body_b = body.encode("utf-8")
-    footer_b = footer.encode("utf-8")
-    if len(preamble_b) + len(body_b) + len(footer_b) > max_bytes:
-        body_budget = max(512, max_bytes - len(preamble_b) - len(footer_b) - 64)
-        body = body_b[:body_budget].decode("utf-8", errors="ignore").rstrip() + "\n... [evidence body capped]"
-    header = preamble + body + footer
+
+    bundles_hdr = "## Sampled Submissions\n"
+    rescues_hdr = "\n\n## Sampled Open Rescue Checkpoints\n"
+    cap_note = "\n... [evidence body capped]"
+
+    def _assemble_prompt(b_blks: list[str], r_blks: list[str], *, capped: bool = False) -> str:
+        b_part = "\n\n".join(b_blks) if b_blks else "(none)"
+        r_part = "\n\n".join(r_blks) if r_blks else "(none)"
+        body_txt = bundles_hdr + b_part + rescues_hdr + r_part
+        if capped:
+            body_txt += cap_note
+        return preamble + body_txt + footer
+
+    # Interleaved UTF-8 byte-budgeted admission across closed, unclosed, unknown, and rescues.
+    # Never slices mid-block; only registers an ID in `bundle_meta`/`rescue_meta` if its complete block fits.
+    queues: list[tuple[str, list[Any]]] = []
+    for q_name, q_items in (
+        ("closed", sel_closed),
+        ("unclosed", sel_unclosed),
+        ("unknown", sel_unknown),
+        ("rescue", sel_rescues),
+    ):
+        if q_items:
+            queues.append((q_name, list(q_items)))
+
+    base_bytes = len(_assemble_prompt([], [], capped=True).encode("utf-8"))
+    avail_body_bytes = max(0, max_bytes - base_bytes)
+    n_groups = len(queues)
+    total_planned = sum(len(q) for _, q in queues)
+    group_reserved = (avail_body_bytes // n_groups) if n_groups > 0 else 0
+    ideal_block_bytes = 2800
+    comfort_mode = total_planned > 0 and avail_body_bytes >= total_planned * 450
+
+    bundle_meta: dict[str, dict[str, Any]] = {}
+    rescue_meta: dict[str, dict[str, Any]] = {}
+    bundle_blocks: list[str] = []
+    rescue_blocks: list[str] = []
+    next_b_idx = 1
+    next_r_idx = 1
+    omitted_any = False
+
+    round_idx = 0
+    while any(q for _, q in queues):
+        for q_pos, (q_name, q_items) in enumerate(queues):
+            if not q_items:
+                continue
+            item = q_items.pop(0)
+            more_left = any(q for _, q in queues)
+            reserve_cap = omitted_any or more_left
+
+            cur_bytes = len(_assemble_prompt(bundle_blocks, rescue_blocks, capped=reserve_cap).encode("utf-8"))
+            is_first_in_sec = (not rescue_blocks) if q_name == "rescue" else (not bundle_blocks)
+            # Adding the first block replaces `"(none)"` (6 bytes); subsequent blocks add `"\n\n"` (2 bytes).
+            delta_overhead = -6 if is_first_in_sec else 2
+            rem_for_block = max_bytes - cur_bytes - delta_overhead
+
+            if comfort_mode:
+                round_target = min(ideal_block_bytes, max(220, (avail_body_bytes // total_planned) - 8))
+            elif round_idx == 0:
+                # Guarantee every non-empty stratum + rescues fits at least 1 complete block in its reserved share.
+                rem_r0_groups = max(1, n_groups - q_pos)
+                fair_r0 = max(0, (max_bytes - cur_bytes) // rem_r0_groups) - max(0, delta_overhead)
+                round_target = min(ideal_block_bytes, fair_r0)
+            else:
+                round_target = min(ideal_block_bytes, max(180, group_reserved - 6))
+
+            this_budget = min(round_target, rem_for_block)
+            if this_budget < 120:
+                omitted_any = True
+                continue
+
+            if q_name == "rescue":
+                rid = f"R{next_r_idx}"
+                blk, r_meta = _render_rescue_block(cfg, rid, item, rescue_dir, max_block_bytes=this_budget)
+                if not blk:
+                    omitted_any = True
+                    continue
+                cand_prompt = _assemble_prompt(bundle_blocks, rescue_blocks + [blk], capped=reserve_cap)
+                if len(cand_prompt.encode("utf-8")) <= max_bytes:
+                    rescue_blocks.append(blk)
+                    rescue_meta[rid] = r_meta
+                    next_r_idx += 1
+                else:
+                    omitted_any = True
+            else:
+                bid = f"B{next_b_idx}"
+                blk = _render_bundle_block(cfg, bid, item, max_block_bytes=this_budget)
+                if not blk:
+                    omitted_any = True
+                    continue
+                cand_prompt = _assemble_prompt(bundle_blocks + [blk], rescue_blocks, capped=reserve_cap)
+                if len(cand_prompt.encode("utf-8")) <= max_bytes:
+                    bundle_blocks.append(blk)
+                    bundle_meta[bid] = {
+                        "stratum": item["stratum"],
+                        "bucket": item["bucket"],
+                        "problem": item["item_ids"][0],
+                        "depth": item["depth"],
+                        "items_count": len(item["item_ids"]),
+                    }
+                    next_b_idx += 1
+                else:
+                    omitted_any = True
+        round_idx += 1
+
+    prompt = _assemble_prompt(bundle_blocks, rescue_blocks, capped=omitted_any)
+    if omitted_any and len(prompt.encode("utf-8")) > max_bytes:
+        prompt = _assemble_prompt(bundle_blocks, rescue_blocks, capped=False)
 
     return {
-        "prompt": header,
+        "prompt": prompt,
         "window_mix": window_mix,
+        "bundle_sample_small": bundle_sample_small,
         "bundle_meta": bundle_meta,
         "rescue_meta": rescue_meta,
         "harness_counts": harness_counts,
@@ -617,7 +1253,13 @@ def score_critic_verdict(raw_verdict: dict[str, Any], packet_meta: dict[str, Any
     stratum_stats: dict[str, dict[str, int]] = {
         "closed": {"total": 0, "bad": 0, "dead": 0},
         "unclosed": {"total": 0, "bad": 0, "dead": 0},
+        "unknown": {"total": 0, "bad": 0, "dead": 0},
     }
+    expected_strata: dict[str, int] = {"closed": 0, "unclosed": 0, "unknown": 0}
+    for meta in bundle_meta.values():
+        s_name = str((meta or {}).get("stratum") or "closed")
+        expected_strata[s_name] = expected_strata.get(s_name, 0) + 1
+        stratum_stats.setdefault(s_name, {"total": 0, "bad": 0, "dead": 0})
     label_counts: dict[str, int] = {}
 
     for entry in b_labels_in:
@@ -632,6 +1274,7 @@ def score_critic_verdict(raw_verdict: dict[str, Any], packet_meta: dict[str, Any
         seen_b.add(bid)
         meta = bundle_meta[bid]
         stratum = str(meta.get("stratum") or "closed")
+        stratum_stats.setdefault(stratum, {"total": 0, "bad": 0, "dead": 0})
         stratum_stats[stratum]["total"] += 1
         if lbl in BAD_BUNDLE_LABELS:
             stratum_stats[stratum]["bad"] += 1
@@ -674,13 +1317,52 @@ def score_critic_verdict(raw_verdict: dict[str, Any], packet_meta: dict[str, Any
     def _rate(num: int, den: int) -> float:
         return round(num / den, 4) if den > 0 else 0.0
 
+    missing_bundle_ids = [bid for bid in bundle_meta if bid not in seen_b]
+    missing_rescue_ids = [rid for rid in rescue_meta if rid not in seen_r]
+    stratum_coverage: dict[str, dict[str, Any]] = {}
+    zero_stratum = False
+    for s_name, exp_n in expected_strata.items():
+        got_n = stratum_stats[s_name]["total"]
+        if exp_n > 0 or s_name in ("closed", "unclosed"):
+            stratum_coverage[s_name] = {
+                "expected": exp_n,
+                "returned": got_n,
+                "coverage_rate": _rate(got_n, exp_n) if exp_n > 0 else 1.0,
+            }
+        if exp_n > 0 and got_n == 0:
+            zero_stratum = True
+    exp_r = len(rescue_meta)
+    got_r = len(scored_rescues)
+    stratum_coverage["rescues"] = {
+        "expected": exp_r,
+        "returned": got_r,
+        "coverage_rate": _rate(got_r, exp_r) if exp_r > 0 else 1.0,
+    }
+    if exp_r > 0 and got_r == 0:
+        zero_stratum = True
+
+    total_sampled = len(bundle_meta) + len(rescue_meta)
+    total_missing = len(missing_bundle_ids) + len(missing_rescue_ids)
+    if total_sampled == 0:
+        coverage_ok = True
+    else:
+        over_half_missing = (
+            (total_missing * 2 > total_sampled)
+            or (bool(bundle_meta) and len(missing_bundle_ids) * 2 > len(bundle_meta))
+            or (bool(rescue_meta) and len(missing_rescue_ids) * 2 > len(rescue_meta))
+        )
+        coverage_ok = (not zero_stratum) and (not over_half_missing)
+
     cl_bad = _rate(stratum_stats["closed"]["bad"], stratum_stats["closed"]["total"])
     cl_dead = _rate(stratum_stats["closed"]["dead"], stratum_stats["closed"]["total"])
     un_bad = _rate(stratum_stats["unclosed"]["bad"], stratum_stats["unclosed"]["total"])
     un_dead = _rate(stratum_stats["unclosed"]["dead"], stratum_stats["unclosed"]["total"])
+    unk_bad = _rate(stratum_stats["unknown"]["bad"], stratum_stats["unknown"]["total"])
+    unk_dead = _rate(stratum_stats["unknown"]["dead"], stratum_stats["unknown"]["total"])
 
     win_closed = int(mix.get("closed_roots") or 0) + int(mix.get("closed_leaves_and_subtrees") or 0)
     win_unclosed = int(mix.get("unclosed_reductions") or 0)
+    win_unknown = int(mix.get("unknown_reductions") or 0)
     active_w = 0
     bad_num = 0.0
     dead_num = 0.0
@@ -692,6 +1374,10 @@ def score_critic_verdict(raw_verdict: dict[str, Any], packet_meta: dict[str, Any
         active_w += win_unclosed
         bad_num += win_unclosed * un_bad
         dead_num += win_unclosed * un_dead
+    if win_unknown > 0 and stratum_stats["unknown"]["total"] > 0:
+        active_w += win_unknown
+        bad_num += win_unknown * unk_bad
+        dead_num += win_unknown * unk_dead
 
     weighted_bad = round(bad_num / active_w, 4) if active_w > 0 else 0.0
     weighted_dead = round(dead_num / active_w, 4) if active_w > 0 else 0.0
@@ -701,9 +1387,15 @@ def score_critic_verdict(raw_verdict: dict[str, Any], packet_meta: dict[str, Any
     open_rescues_total = int(mix.get("open_rescues_total") or 0)
     rescue_noise_rate = _rate(r_noise, len(scored_rescues))
 
+    rescue_bloat_sample_ok = (
+        len(scored_rescues) >= min(3, len(rescue_meta)) and len(scored_rescues) >= 2
+    )
     rescue_bloat = bool(
-        (rescues_created >= 20 and (rescues_closed / max(1, rescues_created)) < 0.05 and rescue_noise_rate >= 0.50)
-        or (open_rescues_total >= 150 and rescue_noise_rate >= 0.60)
+        rescue_bloat_sample_ok
+        and (
+            (rescues_created >= 20 and (rescues_closed / max(1, rescues_created)) < 0.05 and rescue_noise_rate >= 0.50)
+            or (open_rescues_total >= 150 and rescue_noise_rate >= 0.60)
+        )
     )
 
     if (
@@ -722,6 +1414,10 @@ def score_critic_verdict(raw_verdict: dict[str, Any], packet_meta: dict[str, Any
 
     return {
         "health": health,
+        "coverage_ok": coverage_ok,
+        "missing_bundle_ids": missing_bundle_ids,
+        "missing_rescue_ids": missing_rescue_ids,
+        "stratum_coverage": stratum_coverage,
         "rescue_bloat": rescue_bloat,
         "pathology": str(raw_verdict.get("pathology") or "none").strip()[:120] or "none",
         "summary": str(raw_verdict.get("summary") or "").strip()[:800],
@@ -733,6 +1429,8 @@ def score_critic_verdict(raw_verdict: dict[str, Any], packet_meta: dict[str, Any
             "closed_stratum_dead_rate": cl_dead,
             "unclosed_stratum_bad_rate": un_bad,
             "unclosed_stratum_dead_rate": un_dead,
+            "unknown_stratum_bad_rate": unk_bad,
+            "unknown_stratum_dead_rate": unk_dead,
             "rescue_noise_rate": rescue_noise_rate,
             "label_counts": label_counts,
             "sampled_bundles": len(scored_bundles),
@@ -841,6 +1539,8 @@ _CRITIC_JSON_SCHEMA = json.dumps(
 _CRITIC_SYSTEM_PROMPT = (
     "You are an independent, blind mathematical quality critic with no tools. "
     "Evaluate each Lean item strictly for real mathematical progress toward closing actual problems. "
+    "Upstream statements/<id>.lean files (including -c2/-c3 corrected editions) are immutable; "
+    "never penalize complete root proofs for upstream statement scope. "
     "Respond ONLY with a single raw JSON object matching the required schema."
 )
 
@@ -877,8 +1577,8 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
             if not s.startswith("{"):
                 continue
             try:
-                ev = json.loads(s)
-            except json.JSONDecodeError:
+                ev = json.loads(s, parse_constant=reject_json_constant)
+            except (json.JSONDecodeError, ValueError):
                 continue
             if isinstance(ev, dict) and ev.get("event") == "result" and isinstance(ev.get("result"), dict):
                 unwrapped = _unwrap(ev["result"])
@@ -886,20 +1586,20 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
                     return unwrapped
 
     try:
-        unwrapped = _unwrap(json.loads(text))
+        unwrapped = _unwrap(json.loads(text, parse_constant=reject_json_constant))
         if unwrapped is not None:
             return unwrapped
     except json.JSONDecodeError:
         pass
     m = _JSON_FENCE_RE.search(text)
     if m:
-        unwrapped = _unwrap(json.loads(m.group(1)))
+        unwrapped = _unwrap(json.loads(m.group(1), parse_constant=reject_json_constant))
         if unwrapped is not None:
             return unwrapped
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
-        unwrapped = _unwrap(json.loads(text[start : end + 1]))
+        unwrapped = _unwrap(json.loads(text[start : end + 1], parse_constant=reject_json_constant))
         if unwrapped is not None:
             return unwrapped
     raise ValueError(f"Could not parse JSON object from critic output: {text[:240]}")
@@ -1098,7 +1798,10 @@ def load_latest_critic_verdict(cfg: FleetConfig, *, max_age_sec: float = 86400.0
     if not vp.is_file() or is_link_or_junction(vp):
         return None
     try:
-        obj = json.loads(vp.read_text(encoding="utf-8", errors="replace"))
+        obj = json.loads(
+            vp.read_text(encoding="utf-8", errors="replace"),
+            parse_constant=reject_json_constant,
+        )
     except Exception:
         return None
     if not isinstance(obj, dict):
@@ -1129,7 +1832,14 @@ def should_spawn_critic(
     fail_ep = float(fail_st.get("ts_epoch") or 0.0)
     if fail_ep > 0.0 and (eff_now - fail_ep) < FAILURE_COOLDOWN_SEC:
         return False
-    trig = evaluate_critic_trigger(cfg, state=eff_state, now=eff_now)
+    last_ep = float(eff_state.get("last_step_back_epoch") or 0.0)
+    active_sec = overseer.active_seconds_since(cfg, last_ep, now=eff_now) if last_ep > 0.0 else 0.0
+    trig = evaluate_critic_trigger(
+        cfg,
+        state=eff_state,
+        now=eff_now,
+        active_since_last_sec=active_sec,
+    )
     if not trig["due"]:
         return False
     with file_lock(lp, nonblocking=True) as got:
@@ -1151,100 +1861,187 @@ def _critic_pathology_category(pathology: str) -> str:
 
 
 def apply_critic_feedback(cfg: FleetConfig, verdict: dict[str, Any]) -> dict[str, Any]:
-    """Fold a Blind Critic verdict back into the live pipeline and Rule-of-Two ledger.
+    """Fold a Blind Critic verdict back into advisory attempt notes and the Rule-of-Two ledger.
 
-    - Prunes unclaimed open rescue bundles labeled `STALE_SETUP_NOISE` (status='abandoned').
-    - Annotates `DEAD_END_OR_SUSPECT_H` targets with zero-cooldown `[Blind Critic]` attempt notes
-      (never hard-skipping valid math).
+    - Never auto-abandons or unlinks open rescue bundles on `STALE_SETUP_NOISE`; records a
+      zero-cooldown, non-attempt-counting advisory note instead.
+    - Annotates `DEAD_END_OR_SUSPECT_H` targets with zero-cooldown, non-attempt-counting
+      `[Blind Critic]` notes (never hard-skipping valid math or escalating cooldown tiers).
     - Logs `RED` pathologies and `rescue_bloat` into `systematization_ledger.jsonl` so repeats
       trigger `UNSYSTEMATIZED_REPEAT`.
+    - Idempotent per positive finite verdict `ts_epoch` via `step_back_feedback_state.json`.
     """
-    from . import claims, rescue, systematize
+    from . import claims, systematize
 
-    pruned_rescues: list[str] = []
-    annotated_dead_ends: list[str] = []
-    ledger_categories: list[str] = []
+    if is_link_or_junction(cfg.paths.claims_dir):
+        return {
+            "pruned_rescues": [],
+            "annotated_noise_rescues": [],
+            "annotated_dead_ends": [],
+            "ledger_categories": [],
+        }
+    cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+    fb_lock = _feedback_lock_path(cfg)
+    fb_state_path = _feedback_state_path(cfg)
+    if is_link_or_junction(fb_lock) or is_link_or_junction(fb_state_path):
+        return {
+            "pruned_rescues": [],
+            "annotated_noise_rescues": [],
+            "annotated_dead_ends": [],
+            "ledger_categories": [],
+        }
 
-    for item in verdict.get("rescues") or []:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("label") or "").strip().upper() != "STALE_SETUP_NOISE":
-            continue
-        pid = claims.clean_problem_id(str(item.get("problem") or ""))
-        if not pid:
-            continue
-        try:
-            bundle = rescue.get_rescue_bundle(cfg, pid)
-            if not isinstance(bundle, dict):
+    verdict_ts = _parse_finite_epoch(verdict.get("ts_epoch"))
+
+    with file_lock(fb_lock, timeout_sec=10.0) as have_lock:
+        if not have_lock:
+            return {
+                "pruned_rescues": [],
+                "annotated_noise_rescues": [],
+                "annotated_dead_ends": [],
+                "ledger_categories": [],
+                "lock_timeout": True,
+            }
+
+        fb_state = _load_feedback_state(cfg)
+        last_fb_ts = _parse_finite_epoch(fb_state.get("last_feedback_ts_epoch")) or 0.0
+        raw_applied = fb_state.get("applied_ts_epochs")
+        applied_epochs: list[float] = []
+        if isinstance(raw_applied, list):
+            for x in raw_applied:
+                ep = _parse_finite_epoch(x)
+                if ep is not None:
+                    applied_epochs.append(ep)
+
+        if verdict_ts is not None and (verdict_ts == last_fb_ts or verdict_ts in applied_epochs):
+            return {
+                "pruned_rescues": [],
+                "annotated_noise_rescues": [],
+                "annotated_dead_ends": [],
+                "ledger_categories": [],
+                "skipped_duplicate": True,
+                "ts_epoch": verdict_ts,
+            }
+
+        annotated_noise_rescues: list[str] = []
+        annotated_dead_ends: list[str] = []
+        ledger_categories: list[str] = []
+        seen_noise_pids: set[str] = set()
+        seen_dead_pids: set[str] = set()
+
+        rescue_dir = cfg.paths.claims_dir / "rescue"
+        closed_rescue_dir = rescue_dir / "closed"
+        for item in verdict.get("rescues") or []:
+            if not isinstance(item, dict):
                 continue
-            b_status = str(bundle.get("status") or "").strip().lower()
-            if b_status in ("solved", "abandoned"):
+            if str(item.get("label") or "").strip().upper() != "STALE_SETUP_NOISE":
                 continue
-            if b_status == "claimed" or str(bundle.get("claimed_by") or "").strip():
+            pid = claims.clean_problem_id(str(item.get("problem") or ""))
+            if not pid or pid in seen_noise_pids:
                 continue
-            if rescue.resolve_rescue_bundle(cfg, pid, status="abandoned", worker=""):
-                pruned_rescues.append(pid)
-        except Exception:
-            continue
+            # Skip only if already moved out of open rescue dir into closed/
+            open_json = rescue_dir / f"{pid}.json"
+            closed_json = closed_rescue_dir / f"{pid}.json"
+            if not open_json.is_file() and closed_json.is_file():
+                continue
+            seen_noise_pids.add(pid)
+            reason = str(item.get("reason") or "").strip() or "rescue checkpoint flagged as STALE_SETUP_NOISE"
+            try:
+                note_res = claims.add_attempt_note(
+                    cfg,
+                    pid,
+                    "",
+                    f"[Blind Critic rescue advisory] {reason}"[:240],
+                    cooldown_sec=0.0,
+                    breaks_at="critic_stale_setup_noise",
+                    count_attempt=False,
+                )
+                if isinstance(note_res, dict) and note_res.get("ok"):
+                    annotated_noise_rescues.append(pid)
+            except Exception:
+                continue
 
-    for item in verdict.get("bundles") or []:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("label") or "").strip().upper() != "DEAD_END_OR_SUSPECT_H":
-            continue
-        pid = claims.clean_problem_id(str(item.get("problem") or ""))
-        reason = str(item.get("reason") or "").strip()
-        if not pid or not reason:
-            continue
-        try:
-            note_res = claims.add_attempt_note(
-                cfg,
-                pid,
-                "",
-                f"[Blind Critic] {reason}"[:240],
-                cooldown_sec=0.0,
-                breaks_at="critic_dead_end_or_suspect_h",
-            )
-            if isinstance(note_res, dict) and note_res.get("ok"):
-                annotated_dead_ends.append(pid)
-        except Exception:
-            continue
+        for item in verdict.get("bundles") or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("label") or "").strip().upper() != "DEAD_END_OR_SUSPECT_H":
+                continue
+            pid = claims.clean_problem_id(str(item.get("problem") or ""))
+            reason = str(item.get("reason") or "").strip()
+            if not pid or not reason or pid in seen_dead_pids:
+                continue
+            seen_dead_pids.add(pid)
+            try:
+                note_res = claims.add_attempt_note(
+                    cfg,
+                    pid,
+                    "",
+                    f"[Blind Critic] {reason}"[:240],
+                    cooldown_sec=0.0,
+                    breaks_at="critic_dead_end_or_suspect_h",
+                    count_attempt=False,
+                )
+                if isinstance(note_res, dict) and note_res.get("ok"):
+                    annotated_dead_ends.append(pid)
+            except Exception:
+                continue
 
-    health = str(verdict.get("health") or "").strip().upper()
-    metrics = verdict.get("metrics") if isinstance(verdict.get("metrics"), dict) else {}
-    summary = str(verdict.get("summary") or "").strip()
-    if health == "RED":
-        try:
-            cat = _critic_pathology_category(str(verdict.get("pathology") or ""))
-            bad_pct = round(float(metrics.get("weighted_bad_submit_rate") or 0.0) * 100.0)
-            pathology_lbl = str(verdict.get("pathology") or "quality issue").strip()
-            systematize.log_sys_nudge(
-                cfg,
-                cat,
-                "",
-                f"Blind Critic RED ({bad_pct}% bad): {pathology_lbl} — {summary}"[:280],
-            )
-            ledger_categories.append(cat)
-        except Exception:
-            pass
-    if bool(verdict.get("rescue_bloat")):
-        try:
-            r_noise = round(float(metrics.get("rescue_noise_rate") or 0.0) * 100.0)
-            systematize.log_sys_nudge(
-                cfg,
-                "critic_rescue_bloat",
-                "",
-                f"Blind Critic rescue bloat ({r_noise}% noise): {summary}"[:280],
-            )
-            ledger_categories.append("critic_rescue_bloat")
-        except Exception:
-            pass
+        health = str(verdict.get("health") or "").strip().upper()
+        metrics = verdict.get("metrics") if isinstance(verdict.get("metrics"), dict) else {}
+        summary = str(verdict.get("summary") or "").strip()
+        if health == "RED":
+            try:
+                cat = _critic_pathology_category(str(verdict.get("pathology") or ""))
+                bad_pct = round(float(metrics.get("weighted_bad_submit_rate") or 0.0) * 100.0)
+                pathology_lbl = str(verdict.get("pathology") or "quality issue").strip()
+                systematize.log_sys_nudge(
+                    cfg,
+                    cat,
+                    "",
+                    f"Blind Critic RED ({bad_pct}% bad): {pathology_lbl} — {summary}"[:280],
+                )
+                ledger_categories.append(cat)
+            except Exception:
+                pass
+        if bool(verdict.get("rescue_bloat")):
+            try:
+                r_noise = round(float(metrics.get("rescue_noise_rate") or 0.0) * 100.0)
+                systematize.log_sys_nudge(
+                    cfg,
+                    "critic_rescue_bloat",
+                    "",
+                    f"Blind Critic rescue bloat ({r_noise}% noise): {summary}"[:280],
+                )
+                ledger_categories.append("critic_rescue_bloat")
+            except Exception:
+                pass
 
-    return {
-        "pruned_rescues": pruned_rescues,
+        if verdict_ts is not None:
+            new_applied = [ep for ep in applied_epochs if ep != verdict_ts][-63:]
+            new_applied.append(verdict_ts)
+            new_state = {
+                "last_feedback_ts_epoch": max(last_fb_ts, verdict_ts),
+                "applied_ts_epochs": new_applied,
+                "updated_utc": utc_now_iso(),
+            }
+            if not is_link_or_junction(fb_state_path):
+                try:
+                    atomic_write_text(
+                        fb_state_path,
+                        json.dumps(new_state, indent=2, allow_nan=False) + "\n",
+                    )
+                except OSError:
+                    pass
+
+    out: dict[str, Any] = {
+        "pruned_rescues": [],
+        "annotated_noise_rescues": annotated_noise_rescues,
         "annotated_dead_ends": annotated_dead_ends,
         "ledger_categories": ledger_categories,
     }
+    if verdict_ts is not None:
+        out["ts_epoch"] = verdict_ts
+    return out
 
 
 def run_step_back_critic(
@@ -1275,18 +2072,21 @@ def run_step_back_critic(
 
         state = overseer._load_overseer_state(cfg)
         total_b, total_r = _count_totals(cfg)
+        last_ep = float(state.get("last_step_back_epoch") or 0.0)
+        active_sec = overseer.active_seconds_since(cfg, last_ep, now=now) if last_ep > 0.0 else 0.0
         trig = evaluate_critic_trigger(
             cfg,
             state=state,
             now=now,
             total_bundles=total_b,
             total_rescues_created=total_r,
+            active_since_last_sec=active_sec,
             force=force,
         )
         if not trig["due"]:
             return {"ok": False, "reason": trig["reason"], "trigger": trig}
 
-        since_ep = float(state.get("last_step_back_epoch") or 0.0)
+        since_ep = last_ep
         packet = build_blind_evidence_packet(cfg, since_epoch=since_ep)
         runner = choose_critic_runner(cfg, packet.get("majority_harness", ""))
         if dry_run:
@@ -1316,29 +2116,11 @@ def run_step_back_critic(
                 model=runner["model"],
                 effort=runner["effort"],
             )
+            if not isinstance(raw_verdict, dict):
+                raise ValueError("Critic returned non-object verdict.")
+            # Reject NaN / Infinity anywhere in the critic output before scoring or writing.
+            json.dumps(raw_verdict, allow_nan=False)
             scored = score_critic_verdict(raw_verdict, packet)
-            verdict: dict[str, Any] = {
-                "ts": utc_now_iso(),
-                "ts_epoch": round(now, 2),
-                "trigger": trig,
-                "majority_harness": packet.get("majority_harness", ""),
-                "harness_counts": packet.get("harness_counts") or {},
-                "runner": {
-                    "harness": runner["harness"],
-                    "model": runner["model"],
-                    "effort": runner["effort"],
-                },
-                **scored,
-            }
-
-            feedback = apply_critic_feedback(cfg, verdict)
-            verdict["feedback"] = feedback
-
-            atomic_write_text(_verdict_path(cfg), json.dumps(verdict, indent=2, allow_nan=False) + "\n")
-            hp = _history_path(cfg)
-            if not is_link_or_junction(hp):
-                with hp.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(verdict, allow_nan=False) + "\n")
         except Exception as exc:
             _record_critic_failure(cfg, exc, runner=runner, now=now)
             err_msg = str(exc)[:400]
@@ -1353,7 +2135,145 @@ def run_step_back_critic(
             )
             return {"ok": False, "reason": "critic_failed", "error": err_msg, "trigger": trig}
 
+        # Incomplete / zero-stratum labels are a critic failure — never write GREEN or ack.
+        if not scored.get("coverage_ok", True):
+            cov_err = (
+                f"critic_incomplete_labels: missing_bundles={scored.get('missing_bundle_ids')} "
+                f"missing_rescues={scored.get('missing_rescue_ids')}"
+            )[:400]
+            _record_critic_failure(cfg, cov_err, runner=runner, now=now)
+            log_event(
+                cfg,
+                "step_back_critic",
+                "step_back_critic_failed",
+                touch_hb=False,
+                harness=runner.get("harness", ""),
+                model=runner.get("model", ""),
+                error=cov_err,
+            )
+            return {
+                "ok": False,
+                "reason": "critic_incomplete_labels",
+                "error": cov_err,
+                "trigger": trig,
+                "stratum_coverage": scored.get("stratum_coverage"),
+                "missing_bundle_ids": scored.get("missing_bundle_ids"),
+                "missing_rescue_ids": scored.get("missing_rescue_ids"),
+            }
+
+        # Guarantee a strictly distinct positive `ts_epoch` per run for idempotent feedback tracking.
+        prev_v = load_latest_critic_verdict(cfg, max_age_sec=0.0) or {}
+        prev_fb = _load_feedback_state(cfg)
+        prev_ep = max(
+            _parse_finite_epoch(prev_v.get("ts_epoch")) or 0.0,
+            _parse_finite_epoch(prev_fb.get("last_feedback_ts_epoch")) or 0.0,
+        )
+        verdict_ts = round(now, 2)
+        if verdict_ts <= prev_ep:
+            verdict_ts = round(prev_ep + 0.01, 2)
+
+        verdict: dict[str, Any] = {
+            "ts": utc_now_iso(),
+            "ts_epoch": verdict_ts,
+            "trigger": trig,
+            "majority_harness": packet.get("majority_harness", ""),
+            "harness_counts": packet.get("harness_counts") or {},
+            "runner": {
+                "harness": runner["harness"],
+                "model": runner["model"],
+                "effort": runner["effort"],
+            },
+            **scored,
+            "feedback": {
+                "pruned_rescues": [],
+                "annotated_noise_rescues": [],
+                "annotated_dead_ends": [],
+                "ledger_categories": [],
+                "ts_epoch": verdict_ts,
+            },
+        }
+
+        # Validate JSON, atomically write verdict, append history, and verify ack_step_back
+        # BEFORE executing any side-effecting feedback.
+        try:
+            verdict_json = json.dumps(verdict, indent=2, allow_nan=False) + "\n"
+            history_line = json.dumps(verdict, allow_nan=False) + "\n"
+            vp = _verdict_path(cfg)
+            hp = _history_path(cfg)
+            if is_link_or_junction(vp):
+                raise ValueError(f"Refusing to write verdict through symlink/junction: {vp}")
+            atomic_write_text(vp, verdict_json)
+            if not is_link_or_junction(hp):
+                with hp.open("a", encoding="utf-8") as fh:
+                    fh.write(history_line)
+        except Exception as exc:
+            _record_critic_failure(cfg, exc, runner=runner, now=now)
+            err_msg = str(exc)[:400]
+            log_event(
+                cfg,
+                "step_back_critic",
+                "step_back_critic_failed",
+                touch_hb=False,
+                harness=runner.get("harness", ""),
+                model=runner.get("model", ""),
+                error=err_msg,
+            )
+            return {"ok": False, "reason": "critic_failed", "error": err_msg, "trigger": trig}
+
+        try:
+            ack_res = overseer.ack_step_back(
+                cfg,
+                bundles_total=total_b,
+                rescues_created_total=total_r,
+            )
+        except Exception as exc:
+            ack_err = str(exc)[:400]
+            _record_critic_failure(cfg, f"ack_failed: {ack_err}", runner=runner, now=now)
+            log_event(
+                cfg,
+                "step_back_critic",
+                "step_back_critic_failed",
+                touch_hb=False,
+                harness=runner.get("harness", ""),
+                model=runner.get("model", ""),
+                error=f"ack_failed: {ack_err}",
+            )
+            return {"ok": False, "reason": "ack_failed", "error": ack_err, "trigger": trig}
+
+        if not (isinstance(ack_res, dict) and ack_res.get("ok")):
+            ack_err = (
+                str(ack_res.get("error") or "ack_step_back returned ok=False")
+                if isinstance(ack_res, dict)
+                else "invalid_ack_response"
+            )[:400]
+            _record_critic_failure(cfg, f"ack_failed: {ack_err}", runner=runner, now=now)
+            log_event(
+                cfg,
+                "step_back_critic",
+                "step_back_critic_failed",
+                touch_hb=False,
+                harness=runner.get("harness", ""),
+                model=runner.get("model", ""),
+                error=f"ack_failed: {ack_err}",
+            )
+            return {
+                "ok": False,
+                "reason": "ack_failed",
+                "error": ack_err,
+                "ack": ack_res,
+                "trigger": trig,
+            }
+
         _clear_critic_failure(cfg)
+
+        feedback = apply_critic_feedback(cfg, verdict)
+        verdict["feedback"] = feedback
+        vp = _verdict_path(cfg)
+        if not is_link_or_junction(vp):
+            try:
+                atomic_write_text(vp, json.dumps(verdict, indent=2, allow_nan=False) + "\n")
+            except OSError:
+                pass
 
         health = str(verdict.get("health") or "GREEN")
         severity = "urgent" if health == "RED" else ("warn" if health == "YELLOW" else "info")
@@ -1365,7 +2285,9 @@ def run_step_back_critic(
                 f"Blind Critic [{health}] pathology={verdict['pathology']} "
                 f"bad_rate={verdict['metrics']['weighted_bad_submit_rate']*100:.0f}% "
                 f"rescue_bloat={verdict['rescue_bloat']} "
-                f"pruned={len(feedback['pruned_rescues'])} annotated={len(feedback['annotated_dead_ends'])}: "
+                f"pruned={len(feedback['pruned_rescues'])} "
+                f"noise_notes={len(feedback['annotated_noise_rescues'])} "
+                f"annotated={len(feedback['annotated_dead_ends'])}: "
                 f"{verdict['summary']}"
             )[:500],
             payload={
@@ -1381,11 +2303,6 @@ def run_step_back_critic(
                 "feedback": feedback,
             },
         )
-        overseer.ack_step_back(
-            cfg,
-            bundles_total=total_b,
-            rescues_created_total=total_r,
-        )
         log_event(
             cfg,
             "step_back_critic",
@@ -1398,6 +2315,7 @@ def run_step_back_critic(
             model=runner["model"],
             weighted_bad_submit_rate=verdict["metrics"]["weighted_bad_submit_rate"],
             pruned_rescues=len(feedback["pruned_rescues"]),
+            annotated_noise_rescues=len(feedback["annotated_noise_rescues"]),
             annotated_dead_ends=len(feedback["annotated_dead_ends"]),
             ledger_categories=feedback["ledger_categories"],
         )

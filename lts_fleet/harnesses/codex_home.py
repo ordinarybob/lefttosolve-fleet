@@ -11,10 +11,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +29,7 @@ from ..config import (
     ensure_contained_path,
     file_lock,
     is_link_or_junction,
+    redact_text_secrets,
     redact_url_userinfo,
 )
 from ..resources import (
@@ -89,21 +93,30 @@ _COMPANION_GLOBS: tuple[str, ...] = (
     "models_cache.*.json",
     "cpa-*.json",
 )
-_SECRET_PROVIDER_KEYS: frozenset[str] = frozenset(
+_ALLOWED_MODEL_PROVIDER_KEYS: frozenset[str] = frozenset(
     {
-        "api_key",
-        "apikey",
-        "bearer_token",
-        "experimental_bearer_token",
-        "auth_token",
-        "token",
-        "secret",
-        "client_secret",
-        "access_token",
-        "refresh_token",
-        "password",
-        "http_headers",
+        "name",
+        "base_url",
+        "env_key",
+        "wire_api",
+        "requires_openai_auth",
+        "request_max_retries",
+        "stream_max_retries",
+        "stream_idle_timeout_ms",
     }
+)
+_PROVIDER_STR_KEYS: frozenset[str] = frozenset({"name", "base_url", "env_key", "wire_api"})
+_PROVIDER_BOOL_KEYS: frozenset[str] = frozenset({"requires_openai_auth"})
+_PROVIDER_INT_KEYS: frozenset[str] = frozenset({"request_max_retries", "stream_max_retries"})
+_PROVIDER_NUM_KEYS: frozenset[str] = frozenset({"stream_idle_timeout_ms"})
+_SENSITIVE_QUERY_KEY_RE = re.compile(
+    r"(?i)(?:^|[_-])(?:"
+    r"key|api[_-]?key|apikey|token|secret|auth|authorization|bearer|"
+    r"password|passwd|pass|pwd|sig|signature|credential|cred|session|"
+    r"cookie|lease|jwt|pat|private|access"
+    r")(?:$|[_-])|"
+    r"(?:apikey|api[_-]?key|token|secret|passwd|password|auth|credential|"
+    r"signature|access[_-]?key|subscription[_-]?key)"
 )
 _SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm", "-journal")
 _RACILY_CLEAN_NS = 50_000_000  # 50 ms guard against coarse filesystem mtime granularity
@@ -356,6 +369,7 @@ def _sync_codex_auth_files_unlocked(
                     atomic_write_bytes(dst_auth, src_bytes, mode=file_mode)
                     new_meta = dict(meta)
                     new_meta["source_sha256"] = cur_sha
+                    new_meta["synced_epoch"] = time.time()
                     atomic_write_text(
                         meta_path,
                         json.dumps(new_meta, indent=2) + "\n",
@@ -439,6 +453,7 @@ def _sync_codex_auth_files_unlocked(
         "auth_removed": auth_removed,
         "auth_error": auth_error,
         "failed_sha": failed_sha,
+        "source_sha256": str(meta.get("source_sha256") or ""),
         "acl_hardened": acl_ok,
         "synced_files": synced,
         "removed_files": removed,
@@ -469,6 +484,7 @@ def sync_codex_auth_files(
                 "auth_removed": False,
                 "auth_error": "lock_timeout",
                 "failed_sha": "",
+                "source_sha256": "",
                 "acl_hardened": False,
                 "synced_files": [],
                 "removed_files": [],
@@ -642,8 +658,65 @@ def _is_safe_feature_key(key: str) -> bool:
     return bool(low) and not any(bad in low for bad in _DISALLOWED_FEATURE_SUBSTRS)
 
 
+def _is_sensitive_query_pair(key: str, val: str) -> bool:
+    """Return True if a URL query key/value appears to carry a credential or token."""
+    k = str(key or "").strip()
+    v = str(val or "")
+    if _SENSITIVE_QUERY_KEY_RE.search(k):
+        return True
+    if redact_text_secrets(k, redact_win_paths=False) != k:
+        return True
+    if v and redact_text_secrets(v, redact_win_paths=False) != v:
+        return True
+    if ";" in v:
+        for part in v.split(";"):
+            sub_k = part.split("=", 1)[0].strip()
+            if sub_k and _SENSITIVE_QUERY_KEY_RE.search(sub_k):
+                return True
+    return False
+
+
+def _filter_url_query_string(raw_query: str) -> str:
+    if not raw_query:
+        return ""
+    kept: list[tuple[str, str]] = []
+    for k, v in urllib.parse.parse_qsl(raw_query, keep_blank_values=True):
+        if _is_sensitive_query_pair(k, v):
+            continue
+        kept.append((k, v))
+    return urllib.parse.urlencode(kept, doseq=True) if kept else ""
+
+
+def _sanitize_provider_base_url(raw_url: str) -> str:
+    """Scrub URL userinfo, sensitive query/fragment parameters, and embedded text secrets."""
+    scrubbed = redact_url_userinfo(raw_url)
+    if not scrubbed:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(scrubbed)
+    except ValueError:
+        # Fail closed on unparseable URLs by stripping query/fragment segments entirely.
+        no_qf = scrubbed.split("#", 1)[0].split("?", 1)[0]
+        return redact_text_secrets(no_qf, redact_win_paths=False)
+    clean_netloc = parts.netloc
+    if "@" in clean_netloc:
+        _, host_part = clean_netloc.rsplit("@", 1)
+        clean_netloc = f"<redacted>@{host_part}"
+    clean_query = _filter_url_query_string(parts.query)
+    clean_fragment = parts.fragment
+    if clean_fragment:
+        if "=" in clean_fragment:
+            clean_fragment = _filter_url_query_string(clean_fragment)
+        elif redact_text_secrets(clean_fragment, redact_win_paths=False) != clean_fragment:
+            clean_fragment = ""
+    rebuilt = urllib.parse.urlunsplit(
+        (parts.scheme, clean_netloc, parts.path, clean_query, clean_fragment)
+    )
+    return redact_text_secrets(rebuilt, redact_win_paths=False)
+
+
 def _sanitize_model_providers(providers: dict[str, Any]) -> dict[str, Any]:
-    """Copy `model_providers` settings while stripping inline secrets and raw HTTP headers."""
+    """Copy strictly allowlisted non-secret `model_providers` fields and scrub `base_url` secrets."""
     cleaned: dict[str, Any] = {}
     for raw_k, raw_v in providers.items():
         if not isinstance(raw_v, dict):
@@ -651,22 +724,28 @@ def _sanitize_model_providers(providers: dict[str, Any]) -> dict[str, Any]:
         p_out: dict[str, Any] = {}
         for pk, pv in raw_v.items():
             pk_s = str(pk)
-            pk_low = pk_s.strip().lower()
-            if pk_low in _SECRET_PROVIDER_KEYS:
+            if pk_s not in _ALLOWED_MODEL_PROVIDER_KEYS:
                 continue
-            if isinstance(pv, dict):
-                sub_clean = {
-                    str(sk): sv
-                    for sk, sv in pv.items()
-                    if str(sk).strip().lower() not in _SECRET_PROVIDER_KEYS
-                    and isinstance(sv, (bool, int, float, str, list))
-                }
-                if sub_clean:
-                    p_out[pk_s] = sub_clean
-            elif isinstance(pv, str):
-                p_out[pk_s] = redact_url_userinfo(pv) if pk_low == "base_url" else pv
-            elif isinstance(pv, (bool, int, float, list)):
-                p_out[pk_s] = pv
+            if pk_s in _PROVIDER_STR_KEYS:
+                if not isinstance(pv, str):
+                    continue
+                if pk_s == "base_url":
+                    p_out[pk_s] = _sanitize_provider_base_url(pv)
+                else:
+                    p_out[pk_s] = redact_text_secrets(pv, redact_win_paths=False)
+            elif pk_s in _PROVIDER_BOOL_KEYS:
+                if isinstance(pv, bool):
+                    p_out[pk_s] = pv
+            elif pk_s in _PROVIDER_INT_KEYS:
+                if isinstance(pv, int) and not isinstance(pv, bool):
+                    p_out[pk_s] = pv
+            elif pk_s in _PROVIDER_NUM_KEYS:
+                if (
+                    isinstance(pv, (int, float))
+                    and not isinstance(pv, bool)
+                    and math.isfinite(float(pv))
+                ):
+                    p_out[pk_s] = pv
         if p_out:
             cleaned[str(raw_k)] = p_out
     return cleaned
@@ -982,6 +1061,7 @@ def prepare_fleet_codex_home_with_status(
                 "auth_removed": False,
                 "auth_error": "lock_timeout",
                 "failed_sha": "",
+                "source_sha256": "",
                 "config_updated": False,
                 "synced_files": [],
                 "removed_files": [],

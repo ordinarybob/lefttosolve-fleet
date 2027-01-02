@@ -187,6 +187,51 @@ def mcp_endpoint_path(cfg: FleetConfig) -> Path:
     return cfg.paths.daemons_dir / "mcp_endpoint.json"
 
 
+def mcp_endpoint_preserve_path(cfg: FleetConfig) -> Path:
+    """Return the short-lived sentinel path that preserves `mcp_endpoint.json` across restarts."""
+    ep_path = mcp_endpoint_path(cfg)
+    return ep_path.with_name(f"{ep_path.name}.preserve")
+
+
+def _write_mcp_preserve_sentinel(cfg: FleetConfig) -> bool:
+    preserve_path = mcp_endpoint_preserve_path(cfg)
+    if _is_link_or_parent_link(preserve_path, root=cfg.paths.root):
+        return False
+    try:
+        preserve_path.parent.mkdir(parents=True, exist_ok=True)
+        if _is_link_or_parent_link(preserve_path, root=cfg.paths.root):
+            return False
+        payload = {
+            "pid": os.getpid(),
+            "boot_id": host_boot_id(),
+            "proc_start": process_start_id(os.getpid()),
+            "ts": utc_now_iso(),
+            "preserve": True,
+        }
+        atomic_write_text(preserve_path, json.dumps(payload) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def _unlink_mcp_preserve_sentinel(cfg: FleetConfig) -> None:
+    preserve_path = mcp_endpoint_preserve_path(cfg)
+    if _is_link_or_parent_link(preserve_path, root=cfg.paths.root):
+        return
+    try:
+        preserve_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _is_mcp_running(cfg: FleetConfig) -> bool:
+    """Return True if the shared HTTP MCP daemon is currently running."""
+    mcp_rec = _read_record(cfg.paths.daemons_dir / "mcp.json", root=cfg.paths.root)
+    if mcp_rec is not None and _safe_positive_pid(mcp_rec.get("pid")) is not None and lock_owner_is_alive(mcp_rec):
+        return True
+    return read_live_shared_mcp_endpoint(cfg, probe_health=False) is not None
+
+
 def _is_valid_loopback_mcp_url(raw_url: Any, expected_path: str) -> bool:
     if not isinstance(raw_url, str) or not raw_url.strip():
         return False
@@ -1597,7 +1642,7 @@ def _up_fleet_unlocked(
             }
         )
 
-    expected_names = {s.name for s in specs}
+    configured_names = {s.name for s in expected_daemons(cfg, only="all")} | {s.name for s in specs}
     for rec in list_managed_daemon_records(
         cfg,
         include_core=True,
@@ -1605,7 +1650,7 @@ def _up_fleet_unlocked(
         include_overseers=False,
     ):
         rname = str(rec.get("name") or "")
-        if rname in expected_names or rname == "mcp":
+        if rname in configured_names or rname == "mcp":
             continue
         if rec.get("running"):
             warnings.append(
@@ -2043,6 +2088,7 @@ def _down_fleet_unlocked(
     *,
     only: str = "all",
     timeout_sec: float = 5.0,
+    preserve_mcp_endpoint: bool = False,
 ) -> dict[str, Any]:
     """Internal implementation of `down_fleet`; caller must hold `_daemon_ctl_lock`."""
     tsec = _validate_timeout_sec(timeout_sec)
@@ -2093,45 +2139,63 @@ def _down_fleet_unlocked(
         sp = _stop_sentinel_path(cfg, name)
         return None if _is_link_or_parent_link(sp, root=cfg.paths.root) else sp
 
+    mcp_in_scope = scope in ("all", "mcp")
+    created_preserve_here = False
+    if mcp_in_scope:
+        if preserve_mcp_endpoint:
+            has_live_mcp = any(kind == "mcp" for _idx, _name, kind, _rp, _meta, _pid in live_targets)
+            preserve_path = mcp_endpoint_preserve_path(cfg)
+            if has_live_mcp and not (
+                not _is_link_or_parent_link(preserve_path, root=cfg.paths.root)
+                and preserve_path.is_file()
+            ):
+                created_preserve_here = _write_mcp_preserve_sentinel(cfg)
+        else:
+            _unlink_mcp_preserve_sentinel(cfg)
+
     stop_results_by_idx: dict[int, Any] = {}
-    if len(live_targets) == 1:
-        idx, name, _kind, _rec_path, meta, _pid = live_targets[0]
-        try:
-            stop_results_by_idx[idx] = _stop_verified_daemon(
-                meta,
-                timeout_sec=tsec,
-                stop_file=_safe_stop_file(name),
-                root=cfg.paths.root,
-            )
-        except Exception as exc:
-            stop_results_by_idx[idx] = {
-                "status": "stop_failed",
-                "ok": False,
-                "pid": _safe_positive_pid(meta.get("pid")),
-                "error": sanitize_error_for_client(exc),
-            }
-    elif len(live_targets) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(live_targets), 8)) as pool:
-            fut_map = {
-                pool.submit(
-                    _stop_verified_daemon,
+    try:
+        if len(live_targets) == 1:
+            idx, name, _kind, _rec_path, meta, _pid = live_targets[0]
+            try:
+                stop_results_by_idx[idx] = _stop_verified_daemon(
                     meta,
                     timeout_sec=tsec,
                     stop_file=_safe_stop_file(name),
                     root=cfg.paths.root,
-                ): idx
-                for idx, name, _kind, _rec_path, meta, _pid in live_targets
-            }
-            for fut, idx in fut_map.items():
-                try:
-                    stop_results_by_idx[idx] = fut.result()
-                except Exception as exc:
-                    stop_results_by_idx[idx] = {
-                        "status": "stop_failed",
-                        "ok": False,
-                        "pid": None,
-                        "error": sanitize_error_for_client(exc),
-                    }
+                )
+            except Exception as exc:
+                stop_results_by_idx[idx] = {
+                    "status": "stop_failed",
+                    "ok": False,
+                    "pid": _safe_positive_pid(meta.get("pid")),
+                    "error": sanitize_error_for_client(exc),
+                }
+        elif len(live_targets) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(live_targets), 8)) as pool:
+                fut_map = {
+                    pool.submit(
+                        _stop_verified_daemon,
+                        meta,
+                        timeout_sec=tsec,
+                        stop_file=_safe_stop_file(name),
+                        root=cfg.paths.root,
+                    ): idx
+                    for idx, name, _kind, _rec_path, meta, _pid in live_targets
+                }
+                for fut, idx in fut_map.items():
+                    try:
+                        stop_results_by_idx[idx] = fut.result()
+                    except Exception as exc:
+                        stop_results_by_idx[idx] = {
+                            "status": "stop_failed",
+                            "ok": False,
+                            "pid": None,
+                            "error": sanitize_error_for_client(exc),
+                        }
+    finally:
+        if created_preserve_here:
+            _unlink_mcp_preserve_sentinel(cfg)
 
     for idx, name, kind, rec_path, _meta, pid in live_targets:
         stop_res = stop_results_by_idx.get(idx)
@@ -2190,7 +2254,8 @@ def _down_fleet_unlocked(
 
     _prune_detached_procs()
     final_results = [r for r in results if r is not None]
-    if scope in ("all", "mcp"):
+    if mcp_in_scope and not preserve_mcp_endpoint:
+        _unlink_mcp_preserve_sentinel(cfg)
         ep_path = mcp_endpoint_path(cfg)
         if not _is_link_or_parent_link(ep_path, root=cfg.paths.root):
             mcp_rec = _read_record(cfg.paths.daemons_dir / "mcp.json", root=cfg.paths.root)
@@ -2275,11 +2340,23 @@ def stop_named_daemon(
                 host_boot_id(),
             )
             if done_entry is not None:
+                if safe_name == "mcp" and done_entry.get("ok"):
+                    _unlink_mcp_preserve_sentinel(cfg)
+                    ep_path = mcp_endpoint_path(cfg)
+                    if not _is_link_or_parent_link(ep_path, root=cfg.paths.root):
+                        mcp_rec = _read_record(rec_path, root=cfg.paths.root)
+                        if mcp_rec is None or not lock_owner_is_alive(mcp_rec):
+                            try:
+                                ep_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                 return done_entry
             assert live_meta is not None
             pid = _safe_positive_pid(live_meta.get("pid"))
             sp = _stop_sentinel_path(cfg, safe_name)
             safe_sp = None if _is_link_or_parent_link(sp, root=cfg.paths.root) else sp
+            if safe_name == "mcp":
+                _unlink_mcp_preserve_sentinel(cfg)
             stop_res = _stop_verified_daemon(
                 live_meta,
                 timeout_sec=tsec,
@@ -2290,6 +2367,14 @@ def stop_named_daemon(
                 if not _is_link_or_parent_link(rec_path, root=cfg.paths.root):
                     rec_path.unlink(missing_ok=True)
                 _unlink_stop_sentinel(cfg, safe_name)
+                if safe_name == "mcp":
+                    _unlink_mcp_preserve_sentinel(cfg)
+                    ep_path = mcp_endpoint_path(cfg)
+                    if not _is_link_or_parent_link(ep_path, root=cfg.paths.root):
+                        try:
+                            ep_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 _rotate_log_if_needed(cfg.paths.daemon_logs_dir / f"{safe_name}.log", root=cfg.paths.root)
                 if not stop_res.get("reaped_stale"):
                     log_event(cfg, "daemon_ctl", "daemon_stop", touch_hb=False, daemon=safe_name, pid=pid)
@@ -2326,63 +2411,117 @@ def restart_fleet(
     tsec = _validate_timeout_sec(timeout_sec)
     wait_sec = _validate_timeout_sec(startup_wait_sec, allow_zero=True, name="startup_wait_sec")
     expected_daemons(cfg, only=only)
+    scope = (only or "all").strip().lower()
     sync_warn = _maybe_sync_missing_worktrees(cfg, only=only, cmd_builder=cmd_builder)
     pad = tsec * 2.0 + 20.0
     lock_timeout = max(30.0, pad if math.isfinite(pad) else 3600.0)
     with _daemon_ctl_lock(cfg, timeout_sec=lock_timeout):
-        stopped = _down_fleet_unlocked(cfg, only=only, timeout_sec=tsec)
-        if not stopped["ok"]:
-            ext_running = list(stopped.get("external_running") or [])
-            if ext_running:
-                ext_desc = ", ".join(f"{e['name']} (PID {e['pid']})" for e in ext_running)
-                err_msg = sanitize_error_for_client(
-                    f"Foreground daemon(s) still running ({ext_desc}); "
-                    "stop them from their terminal before restarting; aborting restart."
-                )
-            else:
-                base_err = str(
-                    stopped.get("error_summary")
-                    or stopped.get("error")
-                    or "Failed to stop one or more daemons cleanly"
-                ).strip()
-                if "aborting restart" not in base_err.lower():
-                    base_err = f"{base_err}; aborting restart."
-                err_msg = sanitize_error_for_client(base_err)
-            return {
-                "ts": utc_now_iso(),
-                "ok": False,
-                "only": only,
-                "external_running": ext_running,
-                "down": stopped,
-                "up": None,
-                "error": err_msg,
-                "error_summary": err_msg,
-            }
-        started = _up_fleet_unlocked(
-            cfg,
-            only=only,
-            startup_wait_sec=wait_sec,
-            cmd_builder=cmd_builder,
+        mcp_in_scope = scope in ("all", "mcp")
+        mcp_was_running = _is_mcp_running(cfg) if mcp_in_scope else False
+        should_write_preserve = mcp_in_scope and (
+            mcp_was_running or scope == "mcp" or mcp_endpoint_path(cfg).exists()
         )
-        ok_all = bool(stopped["ok"] and started["ok"])
-        err_summary = (
-            ""
-            if ok_all
-            else sanitize_error_for_client(
-                started.get("error_summary") or started.get("error") or "One or more daemons failed to restart."
+        if should_write_preserve:
+            _write_mcp_preserve_sentinel(cfg)
+        try:
+            stopped = _down_fleet_unlocked(
+                cfg,
+                only=only,
+                timeout_sec=tsec,
+                preserve_mcp_endpoint=mcp_in_scope,
             )
-        )
-        out: dict[str, Any] = {
-            "ts": utc_now_iso(),
-            "ok": ok_all,
-            "only": only,
-            "external_running": [],
-            "down": stopped,
-            "up": started,
-            "error_summary": err_summary,
-        }
-        if not ok_all:
-            out["error"] = err_summary
-        if sync_warn:
-            out.setdefault("warnings", []).append(sync_warn)
-        return out
+            if not stopped["ok"]:
+                ext_running = list(stopped.get("external_running") or [])
+                if ext_running:
+                    ext_desc = ", ".join(f"{e['name']} (PID {e['pid']})" for e in ext_running)
+                    err_msg = sanitize_error_for_client(
+                        f"Foreground daemon(s) still running ({ext_desc}); "
+                        "stop them from their terminal before restarting; aborting restart."
+                    )
+                else:
+                    base_err = str(
+                        stopped.get("error_summary")
+                        or stopped.get("error")
+                        or "Failed to stop one or more daemons cleanly"
+                    ).strip()
+                    if "aborting restart" not in base_err.lower():
+                        base_err = f"{base_err}; aborting restart."
+                    err_msg = sanitize_error_for_client(base_err)
+                return {
+                    "ts": utc_now_iso(),
+                    "ok": False,
+                    "only": only,
+                    "external_running": ext_running,
+                    "down": stopped,
+                    "up": None,
+                    "error": err_msg,
+                    "error_summary": err_msg,
+                }
+            started = _up_fleet_unlocked(
+                cfg,
+                only=only,
+                startup_wait_sec=wait_sec,
+                cmd_builder=cmd_builder,
+            )
+            if scope == "all" and mcp_was_running:
+                mcp_started = _up_fleet_unlocked(
+                    cfg,
+                    only="mcp",
+                    startup_wait_sec=wait_sec,
+                    cmd_builder=cmd_builder,
+                )
+                merged_daemons = list(started.get("daemons") or [])
+                merged_daemons.extend(mcp_started.get("daemons") or [])
+                merged_warnings = list(started.get("warnings") or [])
+                for warn in mcp_started.get("warnings") or []:
+                    if warn not in merged_warnings:
+                        merged_warnings.append(warn)
+                merged_ok = bool(started.get("ok", False) and mcp_started.get("ok", False))
+                merged_err = (
+                    ""
+                    if merged_ok
+                    else _summarize_daemon_errors(
+                        merged_daemons,
+                        fallback=(
+                            str(started.get("error_summary") or started.get("error") or "").strip()
+                            or str(mcp_started.get("error_summary") or mcp_started.get("error") or "").strip()
+                            or "One or more daemons failed to start."
+                        ),
+                    )
+                )
+                started = {
+                    **started,
+                    "ok": merged_ok,
+                    "daemons": merged_daemons,
+                    "warnings": merged_warnings,
+                    "error_summary": merged_err,
+                }
+                if not merged_ok:
+                    started["error"] = merged_err
+                else:
+                    started.pop("error", None)
+            ok_all = bool(stopped["ok"] and started["ok"])
+            err_summary = (
+                ""
+                if ok_all
+                else sanitize_error_for_client(
+                    started.get("error_summary") or started.get("error") or "One or more daemons failed to restart."
+                )
+            )
+            out: dict[str, Any] = {
+                "ts": utc_now_iso(),
+                "ok": ok_all,
+                "only": only,
+                "external_running": [],
+                "down": stopped,
+                "up": started,
+                "error_summary": err_summary,
+            }
+            if not ok_all:
+                out["error"] = err_summary
+            if sync_warn:
+                out.setdefault("warnings", []).append(sync_warn)
+            return out
+        finally:
+            if mcp_in_scope:
+                _unlink_mcp_preserve_sentinel(cfg)

@@ -149,6 +149,8 @@ _ENV_KEYS = (
     "OMA_GITHUB_HANDLE",
     "LTS_AGGRESSIVENESS",
     "LTS_FLEET_CONFIG",
+    "LTS_FLEET_ALLOW_PLUGINS",
+    "LTS_FLEET_TRUSTED_PLUGIN_ROOTS",
     "OMA_SUBMIT",
     "OMA_SUBMIT_KEY",
     "ELAN_HOME",
@@ -771,12 +773,16 @@ class FleetOrchestrationTests(unittest.TestCase):
         with mock.patch("lts_fleet.cli.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)), \
              mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)), \
              mock.patch("lts_fleet.setup_init.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)):
-            # 1a. Untrusted custom backend plugin is refused by default
+            # 1a. Untrusted custom backend plugin is refused by default (and legacy global bypass no longer trusts)
             rc_untrusted, out_untrusted, _ = _run_cli(["resources", "--json"])
             self.assertEqual(rc_untrusted, 0)
             self.assertIn("Refusing to load untrusted workspace plugin", json.loads(out_untrusted)["backend"])
+            with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+                rc_legacy, out_legacy, _ = _run_cli(["resources", "--json"])
+            self.assertEqual(rc_legacy, 0)
+            self.assertIn("Refusing to load untrusted workspace plugin", json.loads(out_legacy)["backend"])
 
-        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}), \
+        with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.cfg.paths.root)}), \
              mock.patch("lts_fleet.cli.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)), \
              mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)), \
              mock.patch("lts_fleet.setup_init.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5)):
@@ -2619,8 +2625,14 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue(rec_untrusted["active"])
         self.assertIsNone(rec_untrusted["probe_rc"])
 
+        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rec_legacy = check_external_blocker_recovery(self.cfg, state={})
+        self.assertTrue(rec_legacy["active"])
+        self.assertIsNone(rec_legacy["probe_rc"])
+
         blk_state: dict = {}
-        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+        with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.cfg.paths.root)}):
             rec1 = check_external_blocker_recovery(self.cfg, state=blk_state)
         self.assertTrue(rec1["active"])
         self.assertEqual(rec1["probe_rc"], 0)
@@ -2632,7 +2644,7 @@ class FleetOrchestrationTests(unittest.TestCase):
         self.assertTrue({"EXTERNAL_BLOCKER_RECOVERED", "EXTERNAL_DEPENDENCY_CHANGED", "EXTERNAL_BLOCKER_RECHECK_DUE"}.issubset({e["event_type"] for e in bus_evs}))
 
         # Immediate re-check deduplicates already-published advisories
-        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+        with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.cfg.paths.root)}):
             rec2 = check_external_blocker_recovery(self.cfg, state=blk_state)
         self.assertEqual(rec2["published"], [])
         unblock_external(self.cfg)

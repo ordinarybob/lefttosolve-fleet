@@ -70,6 +70,7 @@ _ENV_KEYS_TO_ISOLATE = (
     "LTS_AGGRESSIVENESS",
     "LTS_FLEET_CONFIG",
     "LTS_FLEET_ALLOW_PLUGINS",
+    "LTS_FLEET_TRUSTED_PLUGIN_ROOTS",
     "OMA_SUBMIT",
     "OMA_SUBMIT_KEY",
     "ELAN_HOME",
@@ -481,9 +482,9 @@ class HttpUtilAndConfigTests(_FleetTestBase):
         self.assertGreaterEqual(second_until, first_until)
 
         # Host isolation: raw.githubusercontent.com backoff must not block lefttosolve.com
-        iso_cfg_path = self.ws / "iso.config.json"
         iso_ws = self.ws / "iso_ws"
         iso_ws.mkdir(parents=True, exist_ok=True)
+        iso_cfg_path = iso_ws / "iso.config.json"
         iso_cfg = FleetConfig({"schema_version": 2, "github_handle": "testuser", "workspace_dir": str(iso_ws)}, iso_cfg_path)
         iso_cfg.paths.ensure_runtime_dirs()
         http_util._record_api_backoff(iso_cfg, 180.0, "raw 429", url=http_util.RAW_BASE)

@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -296,6 +296,46 @@ _LOCK_WRITE_GRACE_SEC = 15.0
 
 class _ShutdownSignal(BaseException):
     """Raised on SIGTERM so subprocess trees, locks, and in-flight items unwind cleanly."""
+
+
+_DEFER_SHUTDOWN_LOCK = threading.Lock()
+_DEFER_SHUTDOWN_DEPTH = 0
+_PENDING_SHUTDOWN_SIGNAL: _ShutdownSignal | None = None
+
+
+@contextmanager
+def _defer_shutdown_signal():
+    """Defer SIGTERM `_ShutdownSignal` delivery across short commit-to-done critical sections."""
+    global _DEFER_SHUTDOWN_DEPTH, _PENDING_SHUTDOWN_SIGNAL
+    with _DEFER_SHUTDOWN_LOCK:
+        _DEFER_SHUTDOWN_DEPTH += 1
+    exc_active = False
+    try:
+        yield
+    except BaseException:
+        exc_active = True
+        raise
+    finally:
+        pending_exc: _ShutdownSignal | None = None
+        with _DEFER_SHUTDOWN_LOCK:
+            _DEFER_SHUTDOWN_DEPTH = max(0, _DEFER_SHUTDOWN_DEPTH - 1)
+            if _DEFER_SHUTDOWN_DEPTH == 0 and _PENDING_SHUTDOWN_SIGNAL is not None and not exc_active:
+                pending_exc = _PENDING_SHUTDOWN_SIGNAL
+                _PENDING_SHUTDOWN_SIGNAL = None
+        if pending_exc is not None:
+            raise pending_exc
+
+
+def _raise_if_pending_shutdown() -> None:
+    """Raise any SIGTERM `_ShutdownSignal` deferred during a completed or unwound critical section."""
+    global _PENDING_SHUTDOWN_SIGNAL
+    pending_exc: _ShutdownSignal | None = None
+    with _DEFER_SHUTDOWN_LOCK:
+        if _DEFER_SHUTDOWN_DEPTH == 0 and _PENDING_SHUTDOWN_SIGNAL is not None:
+            pending_exc = _PENDING_SHUTDOWN_SIGNAL
+            _PENDING_SHUTDOWN_SIGNAL = None
+    if pending_exc is not None:
+        raise pending_exc
 
 
 def _sha256_file(path: Path) -> str:
@@ -1050,7 +1090,13 @@ def read_submitter_heartbeats(cfg: FleetConfig) -> dict[str, dict[str, Any]]:
             age = round(max(0.0, now - float(meta.get("ts_epoch", st.st_mtime))), 1)
             pid = int(meta.get("pid", 0) or 0)
             state = str(meta.get("state", "unknown"))
-            max_hb_age = 2400.0 if state in ("verifying", "sending") else 300.0
+            from .overseer import stale_processing_threshold_sec
+
+            max_hb_age = (
+                stale_processing_threshold_sec(submitter_slot_live=True)
+                if state in ("verifying", "sending")
+                else 300.0
+            )
             alive = lock_owner_is_alive(meta) if pid > 0 else (age < 180.0)
             out[name] = {
                 "name": name,
@@ -1240,7 +1286,7 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
         daemon_status = "daemon=offline (start `lts-fleet submitter`)"
 
     log_event(cfg, w, "handoff", problem=pid, sha256=sha[:12], bytes=meta["proof_bytes"], **attr_meta)
-    _try_resolve_rescue(cfg, pid, status="solved", worker=w)
+    # Defer rescue resolution until submitter verification accepts the proof into handoff/done/
     print(f"HANDED_OFF: {pid} (sha256={sha[:12]}..., {meta['proof_bytes']} B) -> submitter [{daemon_status}]")
     print("Move immediately to your next target!")
     return 0
@@ -1334,6 +1380,16 @@ def _maybe_rotate_daemon_log(
             except OSError:
                 pass
             return False
+
+
+def _record_bundle_completed_counter(cfg: FleetConfig, *, delta: int = 1) -> None:
+    """Best-effort monotonic increment of `bundles_completed_total` for Blind Step-Back Critic."""
+    try:
+        from .overseer import increment_critic_counters
+
+        increment_critic_counters(cfg, bundles_delta=delta)
+    except Exception:
+        pass
 
 
 def _try_resolve_rescue(
@@ -4879,6 +4935,14 @@ def _atomic_journal_path(sub_oma: Path, orig_name: str) -> Path:
     return _atomic_journals_dir(sub_oma) / f"{digest}.json"
 
 
+def _has_atomic_journal_on_disk(sub_oma: Path, orig_name: str) -> bool:
+    """Return True if an unrecovered atomic bundle journal still exists on disk for `orig_name`."""
+    if not orig_name:
+        return False
+    jp = _atomic_journal_path(sub_oma, orig_name)
+    return jp.is_file() and not is_link_or_junction(jp)
+
+
 def _write_atomic_journal(sub_oma: Path, orig_name: str, data: dict[str, Any]) -> Path:
     jp = _atomic_journal_path(sub_oma, orig_name)
     jp.parent.mkdir(parents=True, exist_ok=True)
@@ -4886,11 +4950,92 @@ def _write_atomic_journal(sub_oma: Path, orig_name: str, data: dict[str, Any]) -
     return jp
 
 
+def _strip_leading_iso_tsv_col(line: str) -> str:
+    """Strip a leading ISO-8601 timestamp column (e.g. from `quarantined.tsv`) when present."""
+    s = (line or "").rstrip("\r\n")
+    if not s:
+        return ""
+    cols = s.split("\t")
+    if len(cols) >= 2:
+        c0 = cols[0].strip()
+        if (
+            c0
+            and not c0.isdigit()
+            and "/" not in c0
+            and "\\" not in c0
+            and not c0.endswith(".lean")
+            and ("T" in c0 or "Z" in c0 or "-" in c0)
+        ):
+            return "\t".join(cols[1:])
+    return s
+
+
+def _parse_manifest_row_rel_sha(bf: str, line: str) -> tuple[str, str, str]:
+    """Parse one non-`site.tsv` batch manifest row into `(rel_path, blob_sha_lower, target)`.
+
+    - `sent.tsv`: canonical `<ts>\t<sub>\t<rel>\t<blob_sha>...` (`cols[2]=rel`, `cols[3]=sha`),
+      falling back to queue-style or path-only when SHA is unavailable.
+    - `quarantined.tsv`, `dropped.tsv`, `site-wait.tsv`: strip optional leading ISO timestamp column
+      before `_queue_row_dedup_key`, matching by `(rel, sha)` whenever a valid blob SHA is present
+      and falling back to path-only when SHA is unavailable.
+    - `queue.tsv`, `sending.tsv`: canonical `_queue_row_dedup_key`.
+    """
+    s = (line or "").rstrip("\r\n")
+    if not s:
+        return "", "", ""
+    if bf in ("queue.tsv", "sending.tsv"):
+        key = _queue_row_dedup_key(s)
+        return key if key is not None else ("", "", "")
+
+    if bf == "sent.tsv":
+        cols = s.split("\t")
+        if len(cols) >= 4:
+            rel = cols[2].strip().replace("\\", "/")
+            sha = cols[3].strip().lower()
+            if rel and _HEX_BLOB_RE.fullmatch(sha):
+                stem = Path(rel).stem
+                return rel, sha, lease_target_id(stem) if stem else ""
+        if len(cols) >= 3 and cols[0].strip().isdigit():
+            rel = cols[1].strip().replace("\\", "/")
+            sha = cols[2].strip().lower()
+            if rel and _HEX_BLOB_RE.fullmatch(sha):
+                target = cols[3].strip() if len(cols) >= 4 else (lease_target_id(Path(rel).stem) if Path(rel).stem else "")
+                return rel, sha, target
+        for col in cols:
+            c = col.strip().replace("\\", "/")
+            if c.startswith(("proofs/", "reductions/", "statements/")) and c.endswith(".lean"):
+                stem = Path(c).stem
+                return c, "", lease_target_id(stem) if stem else ""
+        return "", "", ""
+
+    # quarantined.tsv / dropped.tsv / site-wait.tsv
+    stripped = _strip_leading_iso_tsv_col(s)
+    key = _queue_row_dedup_key(stripped)
+    if key is not None and key[0] and key[1] and _HEX_BLOB_RE.fullmatch(key[1]):
+        return key
+    for cand_line in (stripped, s):
+        cols = cand_line.split("\t")
+        if len(cols) >= 4:
+            rel = cols[2].strip().replace("\\", "/")
+            sha = cols[3].strip().lower()
+            if rel.startswith(("proofs/", "reductions/", "statements/")) and rel.endswith(".lean") and _HEX_BLOB_RE.fullmatch(sha):
+                stem = Path(rel).stem
+                return rel, sha, lease_target_id(stem) if stem else ""
+    for col in stripped.split("\t"):
+        c = col.strip().replace("\\", "/")
+        if c.startswith(("proofs/", "reductions/", "statements/")) and c.endswith(".lean"):
+            stem = Path(c).stem
+            return c, "", lease_target_id(stem) if stem else ""
+    return "", "", ""
+
+
 def _load_oma_checkout_rel_paths(oma_dir: Path) -> tuple[set[str], set[str], set[tuple[str, str, str]], set[str]]:
     """Return `(active_rels, all_rels, row_keys, site_rels)` for one submitter checkout.
 
-    Includes `quarantined.tsv`, `dropped.tsv`, and `site-wait.tsv` so crash recovery treats rows
-    already moved out of `queue.tsv` into terminal/holding manifests as committed.
+    Includes `sent.tsv` (`cols[2]=rel`, `cols[3]=sha`), accepted `site.tsv` (`receipt ` rows),
+    `quarantined.tsv` (with or without leading ISO timestamp), `dropped.tsv`, and `site-wait.tsv`
+    so crash recovery matches by `(rel, sha)` whenever a blob SHA is available and falls back to
+    path-only (`site_rels`) only when no SHA is recorded.
     """
     active_rels: set[str] = set()
     all_rels: set[str] = set()
@@ -4907,17 +5052,83 @@ def _load_oma_checkout_rel_paths(oma_dir: Path) -> tuple[set[str], set[str], set
             all_rels.update(rels)
         if bf in ("queue.tsv", "sending.tsv"):
             active_rels.update(rels)
-        if is_site or bf in ("quarantined.tsv", "dropped.tsv", "site-wait.tsv"):
+        if is_site:
             site_rels.update(rels)
-        if not is_site:
-            try:
-                for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
-                    key = _queue_row_dedup_key(ln)
-                    if key is not None:
-                        row_keys.add(key)
-            except OSError:
-                pass
+            continue
+        try:
+            for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                rel, sha, target = _parse_manifest_row_rel_sha(bf, ln)
+                if not rel:
+                    continue
+                if sha and _HEX_BLOB_RE.fullmatch(sha):
+                    row_keys.add((rel, sha, target))
+                elif bf in ("queue.tsv", "sending.tsv"):
+                    row_keys.add((rel, "", target))
+                else:
+                    site_rels.add(rel)
+        except OSError:
+            pass
     return active_rels, all_rels, row_keys, site_rels
+
+
+def _load_oma_checkout_recovery_manifests(oma_dir: Path) -> dict[str, Any]:
+    """Load per-checkout promotable vs terminal manifest maps for `_recover_orphaned_processing`."""
+    promote_shas: dict[str, set[str]] = {}
+    promote_path_only_rels: set[str] = set()
+    promote_all_rels: set[str] = set()
+    terminal_shas: dict[str, set[str]] = {}
+    terminal_path_only_rels: set[str] = set()
+    terminal_sources: dict[str, set[str]] = {}
+
+    bdir = oma_dir / ".oma" / "batch"
+    for bf in ("queue.tsv", "sending.tsv", "sent.tsv", "site.tsv", "site-wait.tsv"):
+        fp = bdir / bf
+        if is_link_or_junction(fp) or not fp.is_file():
+            continue
+        is_site = bf == "site.tsv"
+        rels, _ = parse_batch_tsv_entries(fp, is_site_tsv=is_site)
+        promote_all_rels.update(rels)
+        if is_site:
+            promote_path_only_rels.update(rels)
+            continue
+        try:
+            for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                rel, sha, _target = _parse_manifest_row_rel_sha(bf, ln)
+                if not rel:
+                    continue
+                promote_all_rels.add(rel)
+                if sha and _HEX_BLOB_RE.fullmatch(sha):
+                    promote_shas.setdefault(rel, set()).add(sha)
+                elif bf in ("sent.tsv", "site-wait.tsv"):
+                    promote_path_only_rels.add(rel)
+        except OSError:
+            continue
+
+    for bf in ("quarantined.tsv", "dropped.tsv"):
+        fp = bdir / bf
+        if is_link_or_junction(fp) or not fp.is_file():
+            continue
+        try:
+            for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                rel, sha, _target = _parse_manifest_row_rel_sha(bf, ln)
+                if not rel:
+                    continue
+                terminal_sources.setdefault(rel, set()).add(bf)
+                if sha and _HEX_BLOB_RE.fullmatch(sha):
+                    terminal_shas.setdefault(rel, set()).add(sha)
+                else:
+                    terminal_path_only_rels.add(rel)
+        except OSError:
+            continue
+
+    return {
+        "promote_shas": promote_shas,
+        "promote_path_only_rels": promote_path_only_rels,
+        "promote_all_rels": promote_all_rels,
+        "terminal_shas": terminal_shas,
+        "terminal_path_only_rels": terminal_path_only_rels,
+        "terminal_sources": terminal_sources,
+    }
 
 
 def _load_oma_checkout_blob_shas(oma_dir: Path) -> dict[str, set[str]]:
@@ -4960,7 +5171,7 @@ def _surface_quarantined_tsv_rows(cfg: FleetConfig, owner_oma: Path, *, safe_sub
         return
     if not rows:
         return
-    rels = [_queue_row_rel_path(r) or r[:80] for r in rows[:20]]
+    rels = [_queue_row_rel_path(_strip_leading_iso_tsv_col(r)) or r[:80] for r in rows[:20]]
     print(
         f"[{utc_now_iso()}] [{safe_sub}] [warn] ATTENTION: {len(rows)} row(s) in {q_tsv} require review/reconciliation: {rels}",
         file=sys.stderr,
@@ -4981,13 +5192,18 @@ def _surface_quarantined_tsv_rows(cfg: FleetConfig, owner_oma: Path, *, safe_sub
         pass
 
 
-def _recover_atomic_journals(cfg: FleetConfig, owner_oma: Path, *, safe_sub: str) -> list[str]:
-    """Recover or clean up durable atomic-bundle journals after a crash or hard kill."""
+def _recover_atomic_journals(cfg: FleetConfig, owner_oma: Path, *, safe_sub: str) -> tuple[list[str], set[str]]:
+    """Recover or clean up durable atomic-bundle journals after a crash or hard kill.
+
+    Returns `(recovered_bundles, deferred_bundles)` where `deferred_bundles` contains original
+    bundle filenames whose journals remain unrecovered on disk (e.g. live batch lock or I/O error).
+    """
     _surface_quarantined_tsv_rows(cfg, owner_oma, safe_sub=safe_sub)
     jdir = _atomic_journals_dir(owner_oma)
     if not jdir.is_dir() or is_link_or_junction(jdir):
-        return []
+        return [], set()
     recovered: list[str] = []
+    deferred_bundles: set[str] = set()
     batch_dir = owner_oma / ".oma" / "batch"
     for jf in sorted(jdir.glob("*.json")):
         if is_link_or_junction(jf):
@@ -5004,10 +5220,12 @@ def _recover_atomic_journals(cfg: FleetConfig, owner_oma: Path, *, safe_sub: str
         if not isinstance(jdata, dict):
             jf.unlink(missing_ok=True)
             continue
+        orig = str(jdata.get("bundle") or "")
         owner = str(jdata.get("owner") or "")
         if owner and owner != safe_sub and not _daemon_owner_is_dead(cfg, owner):
+            if orig:
+                deferred_bundles.add(orig)
             continue
-        orig = str(jdata.get("bundle") or "")
         if orig and (cfg.paths.handoff_done / orig).is_file():
             jf.unlink(missing_ok=True)
             continue
@@ -5025,7 +5243,13 @@ def _recover_atomic_journals(cfg: FleetConfig, owner_oma: Path, *, safe_sub: str
 
         if phase == "committing" and row_keys:
             _active, _all, existing_keys, held_or_site_rels = _load_oma_checkout_rel_paths(owner_oma)
-            if all((rk in existing_keys) or (rk[0] in held_or_site_rels) for rk in row_keys):
+            existing_rel_shas = {(k[0], k[1]) for k in existing_keys if k[0] and k[1]}
+            if all(
+                (rk in existing_keys)
+                or (bool(rk[1]) and (rk[0], rk[1]) in existing_rel_shas)
+                or (rk[0] in held_or_site_rels)
+                for rk in row_keys
+            ):
                 jf.unlink(missing_ok=True)
                 continue
 
@@ -5033,6 +5257,8 @@ def _recover_atomic_journals(cfg: FleetConfig, owner_oma: Path, *, safe_sub: str
             drop_keys = set(row_keys)
             with file_lock(batch_dir / "lock.guard", timeout_sec=10.0) as have_lock:
                 if not have_lock or _oma_batch_lock_is_live(batch_dir / "lock"):
+                    if orig:
+                        deferred_bundles.add(orig)
                     continue
                 q_path = batch_dir / "queue.tsv"
                 lines: list[str] = []
@@ -5044,6 +5270,8 @@ def _recover_atomic_journals(cfg: FleetConfig, owner_oma: Path, *, safe_sub: str
                             if ln.strip()
                         ]
                     except OSError:
+                        if orig:
+                            deferred_bundles.add(orig)
                         continue
                 kept = [ln for ln in lines if _queue_row_dedup_key(ln) not in drop_keys]
                 if replaced_old_rows:
@@ -5052,11 +5280,20 @@ def _recover_atomic_journals(cfg: FleetConfig, owner_oma: Path, *, safe_sub: str
                 if merged != lines:
                     try:
                         if not merged:
-                            _unlink_with_retry(q_path, fallback_empty=True)
+                            if not _unlink_with_retry(q_path, fallback_empty=True):
+                                if orig:
+                                    deferred_bundles.add(orig)
+                                continue
                         else:
                             atomic_write_bytes(q_path, ("\n".join(merged) + "\n").encode("utf-8"))
                     except OSError:
+                        if orig:
+                            deferred_bundles.add(orig)
                         continue
+        elif _oma_batch_lock_is_live(batch_dir / "lock"):
+            if orig:
+                deferred_bundles.add(orig)
+            continue
 
         for section in ("worktree_backups", "lease_backups"):
             for entry in jdata.get(section) or []:
@@ -5095,7 +5332,7 @@ def _recover_atomic_journals(cfg: FleetConfig, owner_oma: Path, *, safe_sub: str
 
         _unlink_with_retry(jf, fallback_empty=False)
         recovered.append(orig or jf.name)
-    return recovered
+    return recovered, deferred_bundles
 
 
 def _collect_meta_stages_and_leases(
@@ -5269,6 +5506,7 @@ def _process_atomic_multi_bundle(
     )
     ticket_path: Path | None = None
     checkout_lock_stack = ExitStack()
+    commit_defer_stack = ExitStack()
     rolled_back = False
     committed = False
 
@@ -5315,9 +5553,11 @@ def _process_atomic_multi_bundle(
                         pass
 
         if queue_committed:
+            if out_state is not None:
+                out_state["item_committed"] = True
             print(
                 f"[{utc_now_iso()}] [{sub_name}] [warn] ROLLBACK INCOMPLETE for {orig_name}: "
-                f"queue.tsv still holds committed rows; preserving journal and beats/",
+                f"queue.tsv still holds committed rows; preserving worktree, leases, journal, and beats/",
                 file=sys.stderr,
                 flush=True,
             )
@@ -5332,6 +5572,11 @@ def _process_atomic_multi_bundle(
                 )
             except Exception:
                 pass
+            rolled_back = True
+            return
+
+        if out_state is not None:
+            out_state["item_committed"] = False
 
         for wf, prev_b in pre_worktree_bytes.items():
             if prev_b is None:
@@ -5350,33 +5595,32 @@ def _process_atomic_multi_bundle(
                 except OSError:
                     pass
 
-        if not queue_committed:
-            protected_leases: set[str] = set()
-            protected_shas: set[str] = set()
-            for name in ("queue.tsv", "sending.tsv"):
-                fp = batch_dir / name
-                if fp.is_file() and not is_link_or_junction(fp):
-                    try:
-                        raw_b = fp.read_bytes()
-                        protected_leases.update(_collect_tsv_leases(raw_b))
-                        for ln in raw_b.decode("utf-8", errors="replace").splitlines():
-                            cols = ln.split("\t")
-                            if len(cols) >= 3 and _HEX_BLOB_RE.fullmatch(cols[2].strip().lower()):
-                                protected_shas.add(cols[2].strip().lower())
-                    except OSError:
-                        pass
-            if beats_dir.is_dir():
+        protected_leases: set[str] = set()
+        protected_shas: set[str] = set()
+        for name in ("queue.tsv", "sending.tsv"):
+            fp = batch_dir / name
+            if fp.is_file() and not is_link_or_junction(fp):
                 try:
-                    for cur_bf in list(beats_dir.iterdir()):
-                        if cur_bf.is_file() and cur_bf not in pre_beat_files and cur_bf.name not in protected_leases:
-                            _unlink_with_retry(cur_bf, fallback_empty=False)
+                    raw_b = fp.read_bytes()
+                    protected_leases.update(_collect_tsv_leases(raw_b))
+                    for ln in raw_b.decode("utf-8", errors="replace").splitlines():
+                        cols = ln.split("\t")
+                        if len(cols) >= 3 and _HEX_BLOB_RE.fullmatch(cols[2].strip().lower()):
+                            protected_shas.add(cols[2].strip().lower())
                 except OSError:
                     pass
-            for bf in written_blob_files:
-                if bf.name.lower() not in protected_shas:
-                    _unlink_with_retry(bf, fallback_empty=False)
+        if beats_dir.is_dir():
+            try:
+                for cur_bf in list(beats_dir.iterdir()):
+                    if cur_bf.is_file() and cur_bf not in pre_beat_files and cur_bf.name not in protected_leases:
+                        _unlink_with_retry(cur_bf, fallback_empty=False)
+            except OSError:
+                pass
+        for bf in written_blob_files:
+            if bf.name.lower() not in protected_shas:
+                _unlink_with_retry(bf, fallback_empty=False)
 
-        if journal_path is not None and not queue_committed:
+        if journal_path is not None:
             _unlink_with_retry(journal_path, fallback_empty=False)
 
         if release_desk:
@@ -5391,6 +5635,16 @@ def _process_atomic_multi_bundle(
         )
         max_retries = _MAX_LOCK_TIMEOUT_RETRIES if is_lock_busy else _MAX_TRANSIENT_RETRIES
         _rollback_atomic_stage(release_desk=(release_on_exhaust and retries > max_retries))
+        if queue_committed:
+            if out_state is not None:
+                out_state["item_committed"] = True
+            print(
+                f"[{utc_now_iso()}] [{sub_name}] [warn] Leaving {orig_name} in processing/ for recovery "
+                f"(queue.tsv still holds committed rows after {reason[:160]})",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False, True
         if retries <= max_retries:
             meta["_retries"] = retries
             backoff_sec = min(60.0, 15.0 * retries) if is_lock_busy else _retry_backoff_sec(retries)
@@ -6306,6 +6560,9 @@ def _process_atomic_multi_bundle(
                 if replaced_old_rows:
                     journal_data["replaced_old_rows"] = list(replaced_old_rows)
                     journal_path = _write_atomic_journal(sub_oma, orig_name, journal_data)
+                commit_defer_stack.enter_context(_defer_shutdown_signal())
+                if out_state is not None:
+                    out_state["item_committed"] = True
                 atomic_write_bytes(q_path, ("\n".join(merged) + "\n").encode("utf-8"))
                 queue_committed = True
                 if bool(meta.get("allow_shorter", False)):
@@ -6337,6 +6594,7 @@ def _process_atomic_multi_bundle(
             except OSError:
                 pass
         _record_done_index_many(cfg, item_ids)
+        _record_bundle_completed_counter(cfg)
         _atomic_ok_attr = _extract_meta_attr(meta) or _worker_attribution_meta(cfg, solver_w)
         _append_result(
             cfg,
@@ -6371,6 +6629,7 @@ def _process_atomic_multi_bundle(
         )
         for pid in item_ids:
             _try_resolve_rescue(cfg, pid, status="solved", worker=solver_w)
+        commit_defer_stack.close()
         return True, True
     except (TimeoutError, OSError):
         if not committed:
@@ -6379,19 +6638,21 @@ def _process_atomic_multi_bundle(
     except Exception as exc:
         if not committed:
             _rollback_atomic_stage(release_desk=False)
-            _quarantine_bundle_on_error(
-                cfg,
-                sub_oma,
-                sub_name=sub_name,
-                claimed_json=claimed_json,
-                orig_name=orig_name,
-                exc=exc,
-                meta=meta,
-                staged_paths=staged_paths,
-                event_name="atomic_bundle_fail",
-                reason="UNEXPECTED_ERROR",
-            )
-            return False, False
+            if not queue_committed:
+                _quarantine_bundle_on_error(
+                    cfg,
+                    sub_oma,
+                    sub_name=sub_name,
+                    claimed_json=claimed_json,
+                    orig_name=orig_name,
+                    exc=exc,
+                    meta=meta,
+                    staged_paths=staged_paths,
+                    event_name="atomic_bundle_fail",
+                    reason="UNEXPECTED_ERROR",
+                )
+                return False, False
+            raise
         raise
     except BaseException:
         if not committed:
@@ -6400,6 +6661,7 @@ def _process_atomic_multi_bundle(
     finally:
         checkout_lock_stack.close()
         _release_atomic_fifo_ticket(ticket_path)
+        commit_defer_stack.close()
 
 
 def _scan_stage_names_in_dir(hdir: Path) -> tuple[set[str], bool]:
@@ -6547,6 +6809,8 @@ def _recover_orphaned_processing(
     batch_dir = sub_oma / ".oma" / "batch"
     cleaned: list[str] = []
     journals_recovered: list[str] = []
+    deferred_by_oma: dict[Path, set[str]] = {}
+    own_journals_checked = False
 
     if not periodic:
         with file_lock(checkout_sync_lock_path(cfg, sub_oma), nonblocking=True) as have_own_sync:
@@ -6576,7 +6840,10 @@ def _recover_orphaned_processing(
                                 cleaned.append(c)
                     finally:
                         _release_send_lock(cfg, s_tok)
-                journals_recovered = _recover_atomic_journals(cfg, sub_oma, safe_sub=safe_sub)
+                journals_recovered, own_deferred = _recover_atomic_journals(cfg, sub_oma, safe_sub=safe_sub)
+                own_journals_checked = True
+                if own_deferred:
+                    deferred_by_oma.setdefault(sub_oma, set()).update(own_deferred)
             else:
                 print(
                     f"[{utc_now_iso()}] [{safe_sub}] Checkout sync lock busy; deferring own-checkout startup recovery",
@@ -6589,20 +6856,21 @@ def _recover_orphaned_processing(
             print(f"[{utc_now_iso()}] [{safe_sub}] Recovered uncommitted atomic journal(s): {journals_recovered}", flush=True)
 
     prefix = f"{safe_sub}__"
-    owner_blob_cache: dict[Path, dict[str, set[str]]] = {}
-    all_sub_blob_cache: list[dict[str, set[str]]] | None = None
+    owner_manifest_cache: dict[Path, dict[str, Any]] = {}
+    all_sub_manifest_cache: list[dict[str, Any]] | None = None
     promoted: list[str] = []
+    terminal: list[str] = []
     recovered: list[str] = []
 
-    def _get_owner_blobs(owner_oma: Path) -> dict[str, set[str]]:
-        if owner_oma not in owner_blob_cache:
-            owner_blob_cache[owner_oma] = _load_oma_checkout_blob_shas(owner_oma)
-        return owner_blob_cache[owner_oma]
+    def _get_owner_manifests(owner_oma: Path) -> dict[str, Any]:
+        if owner_oma not in owner_manifest_cache:
+            owner_manifest_cache[owner_oma] = _load_oma_checkout_recovery_manifests(owner_oma)
+        return owner_manifest_cache[owner_oma]
 
-    def _get_all_submitter_blobs() -> list[dict[str, set[str]]]:
-        nonlocal all_sub_blob_cache
-        if all_sub_blob_cache is None:
-            blobs_list: list[dict[str, set[str]]] = []
+    def _get_all_submitter_manifests() -> list[dict[str, Any]]:
+        nonlocal all_sub_manifest_cache
+        if all_sub_manifest_cache is None:
+            m_list: list[dict[str, Any]] = []
             seen_omas: set[Path] = set()
             for sname in cfg.submitter_names:
                 s_oma = cfg.paths.submitter_oma(sname)
@@ -6613,9 +6881,47 @@ def _recover_orphaned_processing(
                         continue
                     if s_res not in seen_omas:
                         seen_omas.add(s_res)
-                        blobs_list.append(_get_owner_blobs(s_oma))
-            all_sub_blob_cache = blobs_list
-        return all_sub_blob_cache
+                        m_list.append(_get_owner_manifests(s_oma))
+            all_sub_manifest_cache = m_list
+        return all_sub_manifest_cache
+
+    def _item_manifest_status(
+        mstate: dict[str, Any],
+        *,
+        rel: str,
+        blob_sha: str,
+        has_sha_meta: bool,
+        allow_shorter: bool,
+    ) -> tuple[str, str]:
+        """Classify one item against one checkout's manifests: `('promote'|'terminal'|'none', source)`."""
+        if not allow_shorter:
+            if blob_sha:
+                if blob_sha in mstate["promote_shas"].get(rel, set()):
+                    return "promote", "sha"
+                if rel in mstate["promote_path_only_rels"]:
+                    return "promote", "site_or_wait"
+            elif not has_sha_meta:
+                if rel in mstate["promote_all_rels"]:
+                    return "promote", "legacy_rel"
+            else:
+                if rel in mstate["promote_path_only_rels"]:
+                    return "promote", "site_or_wait"
+        else:
+            if blob_sha and blob_sha in mstate["promote_shas"].get(rel, set()):
+                return "promote", "sha"
+
+        srcs = sorted(mstate["terminal_sources"].get(rel, set()))
+        src_label = ",".join(srcs) if srcs else "quarantined.tsv"
+        if blob_sha:
+            if blob_sha in mstate["terminal_shas"].get(rel, set()):
+                return "terminal", src_label
+            if not allow_shorter and rel in mstate["terminal_path_only_rels"]:
+                return "terminal", src_label
+        elif not allow_shorter:
+            if rel in mstate["terminal_shas"] or rel in mstate["terminal_path_only_rels"]:
+                return "terminal", src_label
+
+        return "none", ""
 
     def _staged_blob_sha1(raw_stage: Any) -> str:
         if not raw_stage:
@@ -6670,15 +6976,17 @@ def _recover_orphaned_processing(
                                 file_lock(checkout_sync_lock_path(cfg, owner_oma), nonblocking=True)
                             ):
                                 continue
-                            owner_recovered = _recover_atomic_journals(cfg, owner_oma, safe_sub=safe_sub)
+                            owner_recovered, owner_deferred = _recover_atomic_journals(cfg, owner_oma, safe_sub=safe_sub)
+                            if owner_deferred:
+                                deferred_by_oma.setdefault(owner_oma, set()).update(owner_deferred)
                             if owner_recovered:
                                 journals_recovered.extend(owner_recovered)
                                 print(
                                     f"[{utc_now_iso()}] [{safe_sub}] Recovered uncommitted atomic journal(s) for {owner_name}: {owner_recovered}",
                                     flush=True,
                                 )
-                                owner_blob_cache.pop(owner_oma, None)
-                                all_sub_blob_cache = None
+                                owner_manifest_cache.pop(owner_oma, None)
+                                all_sub_manifest_cache = None
                     except ValueError:
                         pass
                 else:
@@ -6686,6 +6994,23 @@ def _recover_orphaned_processing(
                         file_lock(checkout_sync_lock_path(cfg, sub_oma), nonblocking=True)
                     ):
                         continue
+                    if not periodic and not own_journals_checked:
+                        late_rec, late_def = _recover_atomic_journals(cfg, sub_oma, safe_sub=safe_sub)
+                        own_journals_checked = True
+                        if late_def:
+                            deferred_by_oma.setdefault(sub_oma, set()).update(late_def)
+                        if late_rec:
+                            journals_recovered.extend(late_rec)
+                            print(
+                                f"[{utc_now_iso()}] [{safe_sub}] Recovered uncommitted atomic journal(s): {late_rec}",
+                                flush=True,
+                            )
+                            owner_manifest_cache.pop(sub_oma, None)
+                            all_sub_manifest_cache = None
+
+                # Never move a processing/ item whose atomic journal is deferred or still on disk
+                if orig in deferred_by_oma.get(owner_oma, set()) or _has_atomic_journal_on_disk(owner_oma, orig):
+                    continue
 
                 if not p.is_file() or is_link_or_junction(p):
                     continue
@@ -6713,38 +7038,30 @@ def _recover_orphaned_processing(
 
                 done_dst = cfg.paths.handoff_done / orig
                 failed_dst = cfg.paths.handoff_failed / orig
+                raced_dst = cfg.paths.handoff_raced / orig
                 pending_dst = cfg.paths.handoff_pending / orig
-                if (done_dst.is_file() and not is_link_or_junction(done_dst)) or (
-                    failed_dst.is_file() and not is_link_or_junction(failed_dst)
+                if (
+                    (done_dst.is_file() and not is_link_or_junction(done_dst))
+                    or (failed_dst.is_file() and not is_link_or_junction(failed_dst))
+                    or (raced_dst.is_file() and not is_link_or_junction(raced_dst))
                 ):
                     _unlink_with_retry(p, fallback_empty=False)
                     continue
 
-                # Only auto-promote non-allow_shorter items confirmed in queue/sending/sent.tsv.
-                # Whenever a staged `.lean` file exists (or `sha256` is recorded), require exact blob SHA-1 match.
+                # Consult queue/sending/sent/site (accepted `receipt ` only)/site-wait/quarantined/dropped
+                # before requeueing to pending/. Require exact blob SHA-1 match whenever SHA is present.
                 promote_ids: list[str] = []
-                staged_to_unlink: list[Path] = []
+                terminal_sources_found: set[str] = set()
+                staged_files: list[Path] = []
                 inspect_failed = False
 
-                def _owner_manifest_rels(target_oma: Path) -> set[str]:
-                    rels: set[str] = set()
-                    t_bdir = target_oma / ".oma" / "batch"
-                    for bf in ("queue.tsv", "sending.tsv", "sent.tsv"):
-                        fp = t_bdir / bf
-                        if is_link_or_junction(fp) or not fp.is_file():
-                            continue
-                        rset, _ = parse_batch_tsv_entries(fp, is_site_tsv=False)
-                        rels.update(rset)
-                    return rels
-
                 try:
-                    if isinstance(m, dict) and bool(m.get("allow_shorter", False)):
-                        promote_ids = []
-                    elif isinstance(m, dict) and m.get("bundle_type") == "atomic_multi" and isinstance(m.get("items"), list):
-                        expected_items: list[tuple[str, str, str, bool]] = []
+                    bundle_allow_shorter = bool(m.get("allow_shorter", False)) if isinstance(m, dict) else False
+                    if isinstance(m, dict) and m.get("bundle_type") == "atomic_multi" and isinstance(m.get("items"), list):
+                        expected_items: list[tuple[str, str, str, bool, bool]] = []
                         valid_bundle = len(m["items"]) > 0
                         for it in m["items"]:
-                            if not isinstance(it, dict) or bool(it.get("allow_shorter", False)):
+                            if not isinstance(it, dict):
                                 valid_bundle = False
                                 break
                             it_pid = clean_problem_id(str(it.get("problem", "")))
@@ -6752,6 +7069,7 @@ def _recover_orphaned_processing(
                             if not it_pid or it_kind not in ("proof", "reduction", "statement"):
                                 valid_bundle = False
                                 break
+                            it_allow_shorter = bundle_allow_shorter or bool(it.get("allow_shorter", False))
                             rel = _item_rel_path(it_pid, it_kind)
                             raw_st = it.get("stage_file")
                             has_sha_meta = bool(str(it.get("sha256") or "").strip())
@@ -6759,30 +7077,27 @@ def _recover_orphaned_processing(
                             if blob_sha:
                                 sp = _resolve_stage_path(cfg, str(raw_st), cfg.paths.handoff_pending)
                                 if sp is not None:
-                                    staged_to_unlink.append(sp)
-                                expected_items.append((it_pid, rel, blob_sha, True))
-                            elif has_sha_meta:
-                                valid_bundle = False
-                                break
-                            else:
-                                expected_items.append((it_pid, rel, "", False))
+                                    staged_files.append(sp)
+                            expected_items.append((it_pid, rel, blob_sha, has_sha_meta, it_allow_shorter))
                         if valid_bundle and expected_items:
-                            owner_blobs = _get_owner_blobs(owner_oma)
-                            owner_rels: set[str] | None = None
-                            all_ok = True
-                            for _, rel, sha, need_sha in expected_items:
-                                if need_sha:
-                                    if sha not in owner_blobs.get(rel, set()):
-                                        all_ok = False
-                                        break
-                                else:
-                                    if owner_rels is None:
-                                        owner_rels = _owner_manifest_rels(owner_oma)
-                                    if rel not in owner_rels:
-                                        all_ok = False
-                                        break
-                            if all_ok:
-                                promote_ids = [it_pid for it_pid, _, _, _ in expected_items]
+                            owner_m = _get_owner_manifests(owner_oma)
+                            statuses: list[tuple[str, str]] = []
+                            for _, rel, sha, has_sha_meta, it_allow_shorter in expected_items:
+                                statuses.append(
+                                    _item_manifest_status(
+                                        owner_m,
+                                        rel=rel,
+                                        blob_sha=sha,
+                                        has_sha_meta=has_sha_meta,
+                                        allow_shorter=it_allow_shorter,
+                                    )
+                                )
+                            if all(st == "promote" for st, _ in statuses):
+                                promote_ids = [it_pid for it_pid, _, _, _, _ in expected_items]
+                            else:
+                                for st, src in statuses:
+                                    if st == "terminal":
+                                        terminal_sources_found.update(s for s in src.split(",") if s)
                     elif isinstance(m, dict):
                         prob = clean_problem_id(str(m.get("problem", "")))
                         if prob:
@@ -6791,29 +7106,34 @@ def _recover_orphaned_processing(
                             has_sha_meta = bool(str(m.get("sha256") or "").strip())
                             blob_sha = _staged_blob_sha1(raw_st)
                             if blob_sha:
-                                owner_blobs = _get_owner_blobs(owner_oma)
-                                matched = blob_sha in owner_blobs.get(rel, set())
-                                if not matched:
-                                    matched = any(
-                                        blob_sha in bmap.get(rel, set()) for bmap in _get_all_submitter_blobs()
+                                sp = _resolve_stage_path(cfg, str(raw_st), cfg.paths.handoff_pending)
+                                if sp is not None:
+                                    staged_files.append(sp)
+                            st, src = _item_manifest_status(
+                                _get_owner_manifests(owner_oma),
+                                rel=rel,
+                                blob_sha=blob_sha,
+                                has_sha_meta=has_sha_meta,
+                                allow_shorter=bundle_allow_shorter,
+                            )
+                            if st == "none":
+                                for mstate in _get_all_submitter_manifests():
+                                    cand_st, cand_src = _item_manifest_status(
+                                        mstate,
+                                        rel=rel,
+                                        blob_sha=blob_sha,
+                                        has_sha_meta=has_sha_meta,
+                                        allow_shorter=bundle_allow_shorter,
                                     )
-                                if matched:
-                                    promote_ids = [prob]
-                                    sp = _resolve_stage_path(cfg, str(raw_st), cfg.paths.handoff_pending)
-                                    if sp is not None:
-                                        staged_to_unlink.append(sp)
-                            elif not has_sha_meta:
-                                # Legacy metadata-only record with no staged file or sha256: confirm in queue/sending/sent.tsv
-                                matched = rel in _owner_manifest_rels(owner_oma)
-                                if not matched:
-                                    for sname in cfg.submitter_names:
-                                        s_oma = cfg.paths.submitter_oma(sname)
-                                        if s_oma.is_dir() and not is_link_or_junction(s_oma):
-                                            if rel in _owner_manifest_rels(s_oma):
-                                                matched = True
-                                                break
-                                if matched:
-                                    promote_ids = [prob]
+                                    if cand_st == "promote":
+                                        st, src = cand_st, cand_src
+                                        break
+                                    if cand_st == "terminal" and st == "none":
+                                        st, src = cand_st, cand_src
+                            if st == "promote":
+                                promote_ids = [prob]
+                            elif st == "terminal":
+                                terminal_sources_found.update(s for s in src.split(",") if s)
                 except Exception as exc:
                     inspect_failed = True
                     err_msg = f"{type(exc).__name__}: {exc}"[:200]
@@ -6841,10 +7161,77 @@ def _recover_orphaned_processing(
                         replace_with_retry(p, done_dst)
                     except (FileNotFoundError, OSError):
                         continue
-                    for sp in staged_to_unlink:
+                    for sp in staged_files:
                         _unlink_with_retry(sp, fallback_empty=False)
                     _record_done_index_many(cfg, promote_ids)
+                    _record_bundle_completed_counter(cfg)
+                    _prom_solver = str((m.get("solver") or m.get("worker") or "") if isinstance(m, dict) else "")
+                    for _pid in promote_ids:
+                        _try_resolve_rescue(cfg, _pid, status="solved", worker=_prom_solver)
                     promoted.append(orig)
+                elif terminal_sources_found:
+                    src_str = ",".join(sorted(terminal_sources_found))
+                    is_quar = "quarantined.tsv" in terminal_sources_found
+                    term_status = "quarantine_needs_attention" if is_quar else "dropped_batch_row"
+                    term_reason = "QUARANTINED_BATCH_ROW" if is_quar else "DROPPED_BATCH_ROW"
+                    print(
+                        f"[{utc_now_iso()}] [{safe_sub}] RECORDING terminal ({src_str}) processing item in failed/: {orig}",
+                        flush=True,
+                    )
+                    try:
+                        if isinstance(m, dict):
+                            term_meta = dict(m)
+                            term_meta["_status"] = term_status
+                            term_meta["_reason"] = term_reason
+                            term_meta["_lease_preserved"] = True
+                            term_meta.pop("_next_retry_epoch", None)
+                            _commit_requeue_or_quarantine(p, failed_dst, term_meta)
+                        else:
+                            replace_with_retry(p, failed_dst)
+                    except (FileNotFoundError, OSError):
+                        continue
+                    for sp in staged_files:
+                        if sp.is_file() and not is_link_or_junction(sp):
+                            try:
+                                replace_with_retry(sp, cfg.paths.handoff_failed / sp.name)
+                            except OSError:
+                                pass
+                    try:
+                        atomic_write_text(
+                            cfg.paths.handoff_failed / f"{Path(orig).stem}.log",
+                            f"{term_reason}: recovered from processing/ after matching {src_str}; "
+                            f"recorded terminal without re-verification (lease preserved).\n",
+                        )
+                    except OSError:
+                        pass
+                    try:
+                        _append_result(
+                            cfg,
+                            {
+                                "ts": utc_now_iso(),
+                                "event": "submit_fail",
+                                "submitter": safe_sub,
+                                "bundle": orig,
+                                "status": term_status,
+                                "reason": term_reason,
+                                "manifest": src_str,
+                                "lease_preserved": True,
+                            },
+                        )
+                        log_event(
+                            cfg,
+                            "fleet",
+                            "recover_processing_terminal",
+                            touch_hb=False,
+                            submitter=safe_sub,
+                            bundle=orig,
+                            status=term_status,
+                            reason=term_reason,
+                            manifest=src_str,
+                        )
+                    except Exception:
+                        pass
+                    terminal.append(orig)
                 else:
                     if pending_dst.is_file() and not is_link_or_junction(pending_dst) and isinstance(m, dict):
                         try:
@@ -6877,10 +7264,13 @@ def _recover_orphaned_processing(
     if not periodic:
         _sweep_pending_orphans(cfg)
 
+    all_deferred = sorted({b for bs in deferred_by_oma.values() for b in bs})
     return {
         "cleaned_locks": cleaned,
         "journals_recovered": journals_recovered,
+        "journals_deferred": all_deferred,
         "promoted": promoted,
+        "terminal": terminal,
         "recovered": recovered,
     }
 
@@ -7396,6 +7786,13 @@ def run_submitter_daemon(
     if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
         def _handle_sigterm(signum: int, _frame: Any) -> None:
             nonlocal shutting_down
+            global _PENDING_SHUTDOWN_SIGNAL
+            with _DEFER_SHUTDOWN_LOCK:
+                if _DEFER_SHUTDOWN_DEPTH > 0:
+                    if _PENDING_SHUTDOWN_SIGNAL is None:
+                        _PENDING_SHUTDOWN_SIGNAL = _ShutdownSignal(f"Received SIGTERM ({signum})")
+                    shutting_down = True
+                    return
             if shutting_down:
                 return
             shutting_down = True
@@ -7656,13 +8053,23 @@ def run_submitter_daemon(
                 _release_send_lock(cfg, lock_tok)
 
         while True:
+            _raise_if_pending_shutdown()
             if _stop_requested():
                 raise _ShutdownSignal("Stop sentinel requested shutdown")
             claimed_json: Path | None = None
             meta: dict[str, Any] | None = None
             orig_name = ""
+            item_committed = False
+            active_bundle_state: dict[str, Any] | None = None
             saw_remote_unavailable = False
             had_send_failure = False
+
+            def _current_item_committed() -> bool:
+                return bool(
+                    item_committed
+                    or (active_bundle_state is not None and active_bundle_state.get("item_committed"))
+                    or _has_atomic_journal_on_disk(sub_oma, orig_name)
+                )
             try:
                 f_min, f_idle, watchdog_sec = _reload_submit_cfg()
                 draining_excess = _is_excess_submitter()
@@ -7777,6 +8184,7 @@ def run_submitter_daemon(
                 if claimed_json is not None:
                     hb_state["state"] = "verifying"
                     _write_hb()
+                    item_defer_stack = ExitStack()
                     try:
                         try:
                             meta = json.loads(claimed_json.read_text(encoding="utf-8"))
@@ -7817,6 +8225,7 @@ def run_submitter_daemon(
                                 time.monotonic() - last_remote_unavail_event_mono
                             ) < _REMOTE_UNAVAILABLE_EVENT_MIN_INTERVAL_SEC
                             bundle_state: dict[str, Any] = {"suppress_remote_event": suppress_ev}
+                            active_bundle_state = bundle_state
                             ok_b, need_f = _process_atomic_multi_bundle(
                                 cfg,
                                 backend,
@@ -7829,6 +8238,7 @@ def run_submitter_daemon(
                                 out_state=bundle_state,
                             )
                             claimed_json = None
+                            active_bundle_state = None
                             if bundle_state.get("remote_unavailable"):
                                 saw_remote_unavailable = True
                                 if not suppress_ev:
@@ -8373,6 +8783,8 @@ def run_submitter_daemon(
                                             and not _is_remote_unavailable(vres.exit_code, vres.output)
                                         ):
                                             unexpected_rels: list[str] = []
+                                            item_defer_stack.enter_context(_defer_shutdown_signal())
+                                            item_committed = True
                                             inj_ok, inj_err = _maybe_inject_transfer_batch(
                                                 cfg,
                                                 sub_oma,
@@ -8398,6 +8810,17 @@ def run_submitter_daemon(
                                                     drop_rels=set(unexpected_rels),
                                                     drop_keys=drop_keys,
                                                 )
+                                                rem_q_keys = _read_queue_tsv_keys(q_tsv_path)
+                                                leftover_keys = rem_q_keys - pre_queue_keys
+                                                item_committed = bool(
+                                                    (drop_keys & rem_q_keys)
+                                                    or any(
+                                                        k[0] in (set(unexpected_rels) | {expected_rel})
+                                                        for k in leftover_keys
+                                                    )
+                                                )
+                                                if not item_committed:
+                                                    item_defer_stack.close()
                                                 inject_res = (False, inj_err, unexpected_rels, drop_keys)
                                             else:
                                                 if allow_shorter:
@@ -8410,10 +8833,10 @@ def run_submitter_daemon(
                                         elif pr_waiting_match:
                                             single_committed = True
                                     except BaseException:
-                                        if not single_committed:
+                                        if not single_committed and not item_committed:
                                             _restore_single_stage()
                                         raise
-                                    if not single_committed:
+                                    if not single_committed and not item_committed:
                                         _restore_single_stage()
 
                                 # Remote outage: local dst_proof/lease already restored under checkout_sync_lock;
@@ -8548,48 +8971,75 @@ def run_submitter_daemon(
                                     remote_unavail_streak = 0
                                     remote_unavail_until_mono = 0.0
                                     inject_requeued = False
+                                    inject_left_in_processing = False
                                     if vres.exit_code == 0:
                                         if inject_res is not None:
                                             inj_ok, inj_err, _unexpected_rels, _drop_keys = inject_res
                                         else:
                                             inj_ok, inj_err = True, ""
                                         if not inj_ok:
-                                            inj_out = f"TRANSFER_BATCH_INJECT_FAILED: {inj_err}\n{vres.output}".strip()
-                                            retries = int(meta.get("_retries", 0)) + 1
-                                            if retries <= _MAX_TRANSIENT_RETRIES:
-                                                backoff_sec = _retry_backoff_sec(retries)
-                                                meta["_retries"] = retries
-                                                meta["_next_retry_epoch"] = round(time.time() + backoff_sec, 2)
-                                                _commit_requeue_or_quarantine(claimed_json, cfg.paths.handoff_pending / orig_name, meta)
+                                            if item_committed:
                                                 claimed_json = None
-                                                log_event(
-                                                    cfg,
-                                                    "fleet",
-                                                    "submit_infra_requeue",
-                                                    touch_hb=False,
-                                                    problem=prob,
-                                                    retries=retries,
-                                                    reason="TRANSFER_BATCH_INJECT_FAILED",
-                                                )
+                                                inject_left_in_processing = True
                                                 print(
-                                                    f"[{utc_now_iso()}] [{safe_sub}] REQUEUED {prob} "
-                                                    f"(TRANSFER_BATCH_INJECT_FAILED retry {retries}/{_MAX_TRANSIENT_RETRIES}, backoff={backoff_sec:.0f}s)",
+                                                    f"[{utc_now_iso()}] [{safe_sub}] [warn] ROLLBACK INCOMPLETE for {prob} ({orig_name}): "
+                                                    f"queue.tsv still holds committed row(s) after TRANSFER_BATCH_INJECT_FAILED ({inj_err}); "
+                                                    f"leaving in processing/ for recovery and preserving staged proof/lease",
+                                                    file=sys.stderr,
                                                     flush=True,
                                                 )
-                                                inject_requeued = True
+                                                try:
+                                                    log_event(
+                                                        cfg,
+                                                        "fleet",
+                                                        "submit_rollback_incomplete",
+                                                        touch_hb=False,
+                                                        submitter=safe_sub,
+                                                        problem=prob,
+                                                        bundle=orig_name,
+                                                        reason=inj_err[:200],
+                                                    )
+                                                except Exception:
+                                                    pass
                                             else:
-                                                meta["_retries"] = retries
-                                                vres = VerifyResult(
-                                                    exit_code=1,
-                                                    elapsed_sec=vres.elapsed_sec,
-                                                    wait_sec=vres.wait_sec,
-                                                    output=inj_out,
-                                                    backend_name=vres.backend_name,
-                                                    node_id=getattr(vres, "node_id", "local"),
-                                                    transfer_batch=getattr(vres, "transfer_batch", None),
-                                                )
+                                                inj_out = f"TRANSFER_BATCH_INJECT_FAILED: {inj_err}\n{vres.output}".strip()
+                                                retries = int(meta.get("_retries", 0)) + 1
+                                                if retries <= _MAX_TRANSIENT_RETRIES:
+                                                    backoff_sec = _retry_backoff_sec(retries)
+                                                    meta["_retries"] = retries
+                                                    meta["_next_retry_epoch"] = round(time.time() + backoff_sec, 2)
+                                                    _commit_requeue_or_quarantine(claimed_json, cfg.paths.handoff_pending / orig_name, meta)
+                                                    claimed_json = None
+                                                    log_event(
+                                                        cfg,
+                                                        "fleet",
+                                                        "submit_infra_requeue",
+                                                        touch_hb=False,
+                                                        problem=prob,
+                                                        retries=retries,
+                                                        reason="TRANSFER_BATCH_INJECT_FAILED",
+                                                    )
+                                                    print(
+                                                        f"[{utc_now_iso()}] [{safe_sub}] REQUEUED {prob} "
+                                                        f"(TRANSFER_BATCH_INJECT_FAILED retry {retries}/{_MAX_TRANSIENT_RETRIES}, backoff={backoff_sec:.0f}s)",
+                                                        flush=True,
+                                                    )
+                                                    inject_requeued = True
+                                                else:
+                                                    meta["_retries"] = retries
+                                                    vres = VerifyResult(
+                                                        exit_code=1,
+                                                        elapsed_sec=vres.elapsed_sec,
+                                                        wait_sec=vres.wait_sec,
+                                                        output=inj_out,
+                                                        backend_name=vres.backend_name,
+                                                        node_id=getattr(vres, "node_id", "local"),
+                                                        transfer_batch=getattr(vres, "transfer_batch", None),
+                                                    )
 
-                                    if inject_requeued:
+                                    if inject_left_in_processing:
+                                        pass
+                                    elif inject_requeued:
                                         if not once:
                                             if _sleep_interruptible(5):
                                                 raise _ShutdownSignal("Stop sentinel requested shutdown")
@@ -8626,6 +9076,8 @@ def run_submitter_daemon(
                                             and not _batch_contains_rel_path(sub_oma, f"proofs/{prob}.lean")
                                             and not _NO_TRANSFER_OK_RE.search(vres.output or "")
                                         ):
+                                            item_committed = False
+                                            item_defer_stack.close()
                                             already_q_msg = bool(re.search(r"already queued", vres.output or "", re.I))
                                             retries = int(meta.get("_retries", 0)) + 1
                                             if already_q_msg and retries <= _MAX_TRANSIENT_RETRIES:
@@ -8681,8 +9133,10 @@ def run_submitter_daemon(
                                             print(f"[{utc_now_iso()}] [{safe_sub}] ACCEPTED {prob} in {vres.elapsed_sec:.1f}s [{vres.backend_name}]", flush=True)
                                             # Commit durable done/ JSON BEFORE unlinking staged .lean copy!
                                             replace_with_retry(claimed_json, cfg.paths.handoff_done / orig_name)
+                                            claimed_json = None
                                             _unlink_with_retry(stage_lean, fallback_empty=False)
                                             _record_done_index(cfg, prob)
+                                            _record_bundle_completed_counter(cfg)
                                             _single_ok_attr = _extract_meta_attr(meta) or _worker_attribution_meta(cfg, solver_w)
                                             _append_result(
                                                 cfg,
@@ -8691,6 +9145,7 @@ def run_submitter_daemon(
                                             log_event(cfg, worker_tag, "submit_ok", touch_hb=False, problem=prob, elapsed_sec=vres.elapsed_sec, **_single_ok_attr)
                                             _try_resolve_rescue(cfg, prob, status="solved", worker=solver_w)
                                             last_queue_activity = time.monotonic()
+                                            item_defer_stack.close()
                                         elif proof_raced_re.search(vres.output):
                                             add_raced_cache(cfg, prob, tail[-200:], permanent=True)
                                             _try_resolve_rescue(cfg, prob, status="abandoned", worker=solver_w)
@@ -8742,9 +9197,19 @@ def run_submitter_daemon(
                                             log_event(cfg, worker_tag, "submit_fail", **ev_kwargs)
                                     claimed_json = None
                     except (TimeoutError, OSError) as exc:
+                        # If the item was already committed to queue.tsv (or an atomic journal remains on disk),
+                        # leave it in processing/ so startup/periodic recovery promotes or reconciles it cleanly.
+                        if _current_item_committed():
+                            print(
+                                f"[{utc_now_iso()}] [{safe_sub}] [warn] Deferring post-commit cleanup for {orig_name} "
+                                f"(leaving in processing/ for recovery): {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            claimed_json = None
                         # Bounded backoff requeue (separate caps for lock timeouts vs persistent OSError);
                         # quarantine with _lease_preserved=True once exhausted so poison pills never spin forever.
-                        if claimed_json is not None and claimed_json.is_file():
+                        elif claimed_json is not None and claimed_json.is_file():
                             err_meta = dict(meta) if isinstance(meta, dict) else {}
                             if not err_meta and not is_link_or_junction(claimed_json):
                                 try:
@@ -8830,19 +9295,31 @@ def run_submitter_daemon(
                                 )
                             claimed_json = None
                     except Exception as exc:
-                        # Quarantine unexpected poison-pill bundle (including staged files & desk leases) to failed/
-                        if claimed_json is not None and claimed_json.is_file():
-                            _quarantine_bundle_on_error(
-                                cfg,
-                                sub_oma,
-                                sub_name=safe_sub,
-                                claimed_json=claimed_json,
-                                orig_name=orig_name,
-                                exc=exc,
-                                meta=meta,
+                        if _current_item_committed():
+                            print(
+                                f"[{utc_now_iso()}] [{safe_sub}] [warn] Unexpected post-commit error for {orig_name} "
+                                f"(leaving in processing/ for recovery): {exc}",
+                                file=sys.stderr,
+                                flush=True,
                             )
                             claimed_json = None
-                        print(f"[{utc_now_iso()}] [{safe_sub}] QUARANTINED {orig_name}: {exc}", file=sys.stderr, flush=True)
+                        else:
+                            # Quarantine unexpected poison-pill bundle (including staged files & desk leases) to failed/
+                            if claimed_json is not None and claimed_json.is_file():
+                                _quarantine_bundle_on_error(
+                                    cfg,
+                                    sub_oma,
+                                    sub_name=safe_sub,
+                                    claimed_json=claimed_json,
+                                    orig_name=orig_name,
+                                    exc=exc,
+                                    meta=meta,
+                                )
+                                claimed_json = None
+                            print(f"[{utc_now_iso()}] [{safe_sub}] QUARANTINED {orig_name}: {exc}", file=sys.stderr, flush=True)
+                    finally:
+                        item_defer_stack.close()
+                    _raise_if_pending_shutdown()
 
                 if saw_remote_unavailable:
                     remote_unavail_streak += 1
@@ -8948,7 +9425,7 @@ def run_submitter_daemon(
                     if _sleep_interruptible(poll_sec):
                         raise _ShutdownSignal("Stop sentinel requested shutdown")
             except (KeyboardInterrupt, _ShutdownSignal):
-                if claimed_json is not None and claimed_json.is_file():
+                if claimed_json is not None and claimed_json.is_file() and not _current_item_committed():
                     try:
                         replace_with_retry(claimed_json, cfg.paths.handoff_pending / orig_name)
                         claimed_json = None
@@ -8956,12 +9433,13 @@ def run_submitter_daemon(
                         pass
                 raise
             except Exception as exc:
-                if claimed_json is not None and claimed_json.is_file():
+                if claimed_json is not None and claimed_json.is_file() and not _current_item_committed():
                     try:
                         replace_with_retry(claimed_json, cfg.paths.handoff_pending / orig_name)
                     except OSError:
                         pass
                 print(f"[{utc_now_iso()}] [{safe_sub}] LOOP ERROR (recovering): {exc}", file=sys.stderr, flush=True)
+                _raise_if_pending_shutdown()
                 if once:
                     return 1
                 if _sleep_interruptible(5):
@@ -8971,6 +9449,10 @@ def run_submitter_daemon(
         return 0
     finally:
         hb_stop.set()
+        global _PENDING_SHUTDOWN_SIGNAL
+        with _DEFER_SHUTDOWN_LOCK:
+            if _DEFER_SHUTDOWN_DEPTH == 0:
+                _PENDING_SHUTDOWN_SIGNAL = None
         release_reapable_lock(
             daemon_lock_path,
             expected_token=daemon_token,

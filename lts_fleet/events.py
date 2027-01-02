@@ -17,9 +17,9 @@ from .config import (
     FleetConfig,
     atomic_write_bytes,
     atomic_write_text,
+    build_clean_subprocess_env,
     file_lock,
     is_link_or_junction,
-    is_workspace_trusted_for_plugins,
     normalize_worker_id,
     redact_mapping,
     redact_text_secrets,
@@ -32,6 +32,7 @@ _EVENTS_KEEP_ARCHIVES = 3
 _EVENTS_MAX_PAYLOAD_BYTES = 64 * 1024
 _HEARTBEAT_MAX_PAYLOAD_BYTES = 64 * 1024
 _MAX_ENV_MESSAGE_BYTES = 16 * 1024
+_MAX_INBOX_SENDER_CHARS = 120
 _BUS_ROTATE_BYTES = 512 * 1024  # 512 KiB
 _BUS_KEEP_ARCHIVES = 1
 _BUS_MAX_SUMMARY_BYTES = 1024
@@ -722,22 +723,25 @@ def post_inbox_message(
     if is_link_or_junction(msg_path):
         raise ValueError(f"Refusing to write Maildir message through symlink/junction: {msg_path}")
     now_ep = round(time.time(), 6)
+    clean_sender = redact_text_secrets(str(sender or "").strip())[:_MAX_INBOX_SENDER_CHARS].strip() or "overseer"
+    clean_severity = redact_text_secrets(str(severity or "info").strip())[:32].strip() or "info"
+    clean_message = redact_text_secrets(str(message or "").strip())
     rec = {
         "id": msg_id,
         "ts": _epoch_to_utc_iso(now_ep),
         "ts_epoch": now_ep,
-        "sender": sender,
+        "sender": clean_sender,
         "worker": w,
-        "severity": severity,
-        "message": message.strip(),
+        "severity": clean_severity,
+        "message": clean_message,
         "acked": False,
     }
     atomic_write_text(msg_path, json.dumps(_sanitize_json_value(rec), separators=(",", ":"), allow_nan=False) + "\n")
     try:
-        event_actor = normalize_worker_id(sender) if (sender or "").strip() else "overseer"
+        event_actor = normalize_worker_id(clean_sender) if clean_sender else "overseer"
     except ValueError:
         event_actor = "overseer"
-    log_event(cfg, event_actor, "nudge_sent", touch_hb=False, target_worker=w, severity=severity, msg_id=msg_id)
+    log_event(cfg, event_actor, "nudge_sent", touch_hb=False, target_worker=w, severity=clean_severity, msg_id=msg_id)
 
     # Optional external wake hook — strictly argv list, shell=False, env vars only (never shell interpolation)
     ov = cfg.data.get("overseer", {}) or {}
@@ -755,7 +759,7 @@ def post_inbox_message(
     if isinstance(argv_raw, list) and argv_raw:
         if _is_paused_flag_active(cfg):
             return rec
-        if not is_workspace_trusted_for_plugins(cfg.paths.root):
+        if not cfg.is_trusted_for_plugins():
             print(
                 f"[warn] Skipping overseer.nudge_command_argv in untrusted workspace "
                 f"({cfg.paths.root}); trust workspace plugins to enable workspace hooks.",
@@ -777,10 +781,10 @@ def post_inbox_message(
             log_event(cfg, event_actor, "nudge_hook_fail", touch_hb=False, target_worker=w, error=err_msg)
             return rec
         argv = list(argv_raw)
-        env = os.environ.copy()
+        env = build_clean_subprocess_env(os.environ)
         env["LTS_WORKER"] = w
-        env["LTS_SEVERITY"] = severity
-        env["LTS_MESSAGE"] = _truncate_utf8_text(message.strip(), _MAX_ENV_MESSAGE_BYTES)
+        env["LTS_SEVERITY"] = clean_severity
+        env["LTS_MESSAGE"] = _truncate_utf8_text(clean_message, _MAX_ENV_MESSAGE_BYTES)
         try:
             proc = run_managed_subprocess(
                 argv,

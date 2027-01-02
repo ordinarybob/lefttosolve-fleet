@@ -1362,8 +1362,30 @@ class TestDevTelemetry(unittest.TestCase):
         clean_log.write_text("Worker e stopped cleanly.\n", encoding="utf-8")
         quota_log = self.cfg.paths.root / "solver_e_quota.log"
         quota_log.write_text("HTTP 429 Too Many Requests\n", encoding="utf-8")
+        crash_rec = self.cfg.paths.daemons_dir / "pool_default_e.json"
+        crash_rec.parent.mkdir(parents=True, exist_ok=True)
+        crash_rec.write_text(
+            json.dumps({"pool": "default", "worker": "e", "pid": 999999, "exit_code": 1}),
+            encoding="utf-8",
+        )
 
-        def _make_rt(e_running: bool, *, a_running: bool = True, e_stale: bool = False, log_p: Path = clean_log) -> dict[str, object]:
+        def _make_rt(
+            e_running: bool,
+            *,
+            a_running: bool = True,
+            e_stale: bool = False,
+            log_p: Path = clean_log,
+            rec_p: Path | None = None,
+        ) -> dict[str, object]:
+            e_entry: dict[str, object] = {
+                "worker": "e",
+                "running": e_running,
+                "cooling_down": False,
+                "stale": e_stale,
+                "log_path": str(log_p),
+            }
+            if rec_p is not None:
+                e_entry["record_path"] = str(rec_p)
             return {
                 "pools": [
                     {
@@ -1375,16 +1397,27 @@ class TestDevTelemetry(unittest.TestCase):
                         "running_count": int(a_running) + int(e_running),
                         "workers": [
                             {"worker": "a", "running": a_running, "cooling_down": False, "stale": False, "log_path": str(clean_log)},
-                            {"worker": "e", "running": e_running, "cooling_down": False, "stale": e_stale, "log_path": str(log_p)},
+                            e_entry,
                         ],
                     }
                 ]
             }
 
         ov_idle = {"overseers": []}
-        # 1. Partial pool (a running, e stopped cleanly) -> auto-restart pool default
+        # 1a. Partial pool where worker e stopped cleanly (e_stale=False, no crash record) -> do NOT auto-restart
         with (
-            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True)),
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True, e_stale=False, rec_p=None)),
+            mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
+            mock.patch.object(dispatch_mod, "start_pool_workers", return_value={"ok": True, "workers": [{"worker": "e", "status": "started"}]}) as m_start_clean,
+            mock.patch.object(dispatch_mod, "enforce_quota_policy") as m_quota_clean,
+        ):
+            hygiene.run_hygiene_tick(self.cfg, force_all=False)
+        m_start_clean.assert_not_called()
+        m_quota_clean.assert_not_called()
+
+        # 1b. Genuinely crashed/stale worker (e_stale=True, exit_code=1 in pool record) -> auto-restart worker e
+        with (
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True, e_stale=True, rec_p=crash_rec)),
             mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
             mock.patch.object(dispatch_mod, "start_pool_workers", return_value={"ok": True, "workers": [{"worker": "e", "status": "started"}]}) as m_start,
             mock.patch.object(dispatch_mod, "enforce_quota_policy") as m_quota,
@@ -1406,7 +1439,7 @@ class TestDevTelemetry(unittest.TestCase):
 
         # 3. Real HTTP 429 in dead worker log -> enforce_quota_policy instead of blind restart
         with (
-            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True, e_stale=True, log_p=quota_log)),
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True, e_stale=True, log_p=quota_log, rec_p=crash_rec)),
             mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
             mock.patch.object(dispatch_mod, "start_pool_workers") as m_start3,
             mock.patch.object(dispatch_mod, "enforce_quota_policy", return_value={"ok": True}) as m_quota3,
@@ -1422,7 +1455,7 @@ class TestDevTelemetry(unittest.TestCase):
         hyg_st["worker_auto_restarts"] = {"default:e": [now_ts - 300.0, now_ts - 180.0, now_ts - 60.0]}
         hyg_st_path.write_text(json.dumps(hyg_st), encoding="utf-8")
         with (
-            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True, log_p=clean_log)),
+            mock.patch.object(dispatch_mod, "pool_runtime_status", return_value=_make_rt(False, a_running=True, e_stale=True, log_p=clean_log, rec_p=crash_rec)),
             mock.patch.object(dispatch_mod, "overseer_runtime_status", return_value=ov_idle),
             mock.patch.object(dispatch_mod, "start_pool_workers") as m_start4,
         ):

@@ -132,6 +132,8 @@ SENSITIVE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
         "LTS_ARMADA_ADMIN_TOKEN",
         "LTS_MCP_TOKEN",
         "LTS_TOKEN",
+        "LTS_FLEET_ALLOW_PLUGINS",
+        "LTS_FLEET_TRUSTED_PLUGIN_ROOTS",
         "GH_TOKEN",
         "GITHUB_TOKEN",
         "GH_CONFIG_DIR",
@@ -453,6 +455,7 @@ _reject_json_constant = reject_json_constant
 
 _IO_REPARSE_TAG_MOUNT_POINT: int = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
 _IO_REPARSE_TAG_SYMLINK: int = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_IS_REAL_DARWIN: bool = sys.platform == "darwin"
 _MACOS_SYSTEM_LINK_PREFIXES: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
 _STATIC_GIT_LOCK_RELS: tuple[str, ...] = (
     "index.lock",
@@ -693,7 +696,7 @@ safe_which_no_cwd = which_no_cwd
 
 
 def _is_macos_system_link(path: Path) -> bool:
-    return sys.platform == "darwin" and str(path) in _MACOS_SYSTEM_LINK_PREFIXES
+    return (sys.platform == "darwin" or _IS_REAL_DARWIN) and str(path) in _MACOS_SYSTEM_LINK_PREFIXES
 
 
 def _expand_path_str(raw: str) -> str:
@@ -2627,16 +2630,91 @@ def _trusted_plugins_file() -> Path:
     return Path.home() / ".lts-fleet" / "trusted_plugins.json"
 
 
-def _norm_workspace_trust_key(workspace_root: Path) -> str:
-    return os.path.normcase(os.path.normpath(str(Path(workspace_root).resolve())))
+def _norm_workspace_trust_key(workspace_root: Path | str) -> str:
+    resolved_s = _win_expand_short_names(str(Path(workspace_root).resolve()))
+    return os.path.normcase(os.path.normpath(resolved_s))
+
+
+def _is_path_within_trusted_root(
+    target_resolved: Path,
+    target_key: str,
+    root_resolved: Path,
+    root_key: str,
+) -> bool:
+    if target_key == root_key:
+        return True
+    prefix = root_key if root_key.endswith(os.sep) else (root_key + os.sep)
+    if target_key.startswith(prefix):
+        return True
+    try:
+        if os.path.samefile(target_resolved, root_resolved):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _workspace_matches_trusted_roots_env(ws_resolved: Path, target_key: str) -> bool:
+    raw_roots = os.environ.get("LTS_FLEET_TRUSTED_PLUGIN_ROOTS", "")
+    if not raw_roots or not raw_roots.strip():
+        return False
+    for raw_entry in raw_roots.split(os.pathsep):
+        entry = raw_entry.strip()
+        if sys.platform == "win32" and len(entry) >= 2 and entry[0] == '"' and entry[-1] == '"':
+            entry = entry[1:-1].strip()
+        if not entry or _CONTROL_CHAR_RE.search(entry) or "\x00" in entry:
+            continue
+        if is_unc_or_network_path(entry):
+            continue
+        exp_entry = _expand_path_str(entry)
+        if not exp_entry or _CONTROL_CHAR_RE.search(exp_entry) or "\x00" in exp_entry:
+            continue
+        if is_unc_or_network_path(exp_entry):
+            continue
+        entry_p = Path(exp_entry).expanduser()
+        if is_unc_or_network_path(entry_p):
+            continue
+        if not entry_p.is_absolute():
+            continue
+        if _path_has_link_component(entry_p):
+            continue
+        try:
+            root_res = entry_p.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if is_unc_or_network_path(root_res) or _path_has_link_component(root_res):
+            continue
+        try:
+            root_key = _norm_workspace_trust_key(root_res)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if _is_path_within_trusted_root(ws_resolved, target_key, root_res, root_key):
+            return True
+    return False
 
 
 def is_workspace_trusted_for_plugins(workspace_root: Path) -> bool:
-    """Return True if workspace plugins are explicitly trusted via env var or user-global trust registry."""
-    if os.environ.get("LTS_FLEET_ALLOW_PLUGINS", "").strip().lower() in ("1", "true", "yes"):
-        return True
-    if is_unc_or_network_path(workspace_root):
+    """Return True if workspace plugins are explicitly trusted via `LTS_FLEET_TRUSTED_PLUGIN_ROOTS` or user-global trust registry."""
+    raw_ws = os.fspath(workspace_root) if isinstance(workspace_root, os.PathLike) else str(workspace_root or "")
+    if not raw_ws or _CONTROL_CHAR_RE.search(raw_ws) or "\x00" in raw_ws:
         return False
+    if is_unc_or_network_path(raw_ws):
+        return False
+    ws_p = Path(raw_ws)
+    if is_unc_or_network_path(ws_p):
+        return False
+    try:
+        ws_resolved = ws_p.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if is_unc_or_network_path(ws_resolved):
+        return False
+    try:
+        target_key = _norm_workspace_trust_key(ws_resolved)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if _workspace_matches_trusted_roots_env(ws_resolved, target_key):
+        return True
     trust_file = _trusted_plugins_file()
     if is_link_or_junction(trust_file) or is_link_or_junction(trust_file.parent):
         return False
@@ -2654,14 +2732,12 @@ def is_workspace_trusted_for_plugins(workspace_root: Path) -> bool:
     entries = raw.get("trusted_workspaces")
     if not isinstance(entries, list):
         return False
-    try:
-        target_key = _norm_workspace_trust_key(workspace_root)
-    except (OSError, RuntimeError, ValueError):
-        return False
     for entry in entries:
         if not isinstance(entry, str) or not entry.strip():
             continue
-        if os.path.normcase(os.path.normpath(entry)) == target_key:
+        if is_unc_or_network_path(entry):
+            continue
+        if os.path.normcase(os.path.normpath(_win_expand_short_names(entry))) == target_key:
             return True
     return False
 
@@ -3995,6 +4071,10 @@ def migrate_v1_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
     return FleetConfig._normalize_data(migrated)
 
 
+class _UntrustedWorkspaceRedirectError(ValueError):
+    """Raised when an untrusted fleet.config.json redirects workspace_dir to another directory."""
+
+
 class FleetConfig:
     """Loaded fleet configuration (schema_version 2) paired with resolved workspace paths."""
 
@@ -4040,6 +4120,14 @@ class FleetConfig:
         merged, _warnings = FleetConfig._normalize_data_with_warnings(raw)
         return merged
 
+    def _enforce_workspace_redirect_policy(self, ws_resolved: Path) -> None:
+        cfg_parent = self.config_path.parent.resolve()
+        if _norm_workspace_trust_key(ws_resolved) != _norm_workspace_trust_key(cfg_parent):
+            if not is_workspace_trusted_for_plugins(cfg_parent):
+                raise _UntrustedWorkspaceRedirectError(
+                    "Untrusted fleet.config.json cannot redirect workspace_dir to another directory"
+                )
+
     def _resolve_workspace_path(self, data: dict[str, Any]) -> Path:
         ws_val = data.get("workspace_dir")
         if ws_val is not None and not isinstance(ws_val, (str, os.PathLike)):
@@ -4061,18 +4149,34 @@ class FleetConfig:
             ws = self.config_path.parent / ws
         if is_link_or_junction(ws):
             raise ValueError(f"workspace_dir must not be a symlink or junction: {ws}")
-        return ws.resolve()
+        ws_resolved = ws.resolve()
+        self._enforce_workspace_redirect_policy(ws_resolved)
+        return ws_resolved
+
+    def is_trusted_for_plugins(self) -> bool:
+        """Return True iff both `config_path.parent` and `paths.root` are trusted for plugins."""
+        with self._lock:
+            cfg_parent = self.config_path.parent
+            ws_root = self.paths.root
+        return is_workspace_trusted_for_plugins(cfg_parent) and is_workspace_trusted_for_plugins(ws_root)
 
     def __init__(self, data: dict[str, Any], config_path: Path, *, load_error: str = ""):
         raw = data if isinstance(data, dict) else {}
         self._lock = threading.RLock()
         self._tool_bin_cache: dict[tuple[Any, ...], str | None] = {}
         self._elan_cache: dict[tuple[Any, ...], tuple[str | None, list[str]]] = {}
+        self.config_path = config_path.resolve()
+        if "workspace_dir" in raw and isinstance(raw.get("workspace_dir"), (str, os.PathLike)):
+            try:
+                self._resolve_workspace_path(raw)
+            except _UntrustedWorkspaceRedirectError:
+                raise
+            except (ValueError, TypeError, OSError, RuntimeError):
+                pass
         normalized, warnings = self._normalize_data_with_warnings(raw)
         self.data = normalized
         self.config_warnings: list[str] = warnings
         self._loaded_data_snapshot: dict[str, Any] = copy.deepcopy(normalized)
-        self.config_path = config_path.resolve()
         self.load_error = load_error
         self.last_backup_written: bool = False
         self.last_shims_changed: bool = False
@@ -4103,8 +4207,17 @@ class FleetConfig:
                 )
                 if not isinstance(raw, dict):
                     return False
+                if "workspace_dir" in raw and isinstance(raw.get("workspace_dir"), (str, os.PathLike)):
+                    try:
+                        self._resolve_workspace_path(raw)
+                    except _UntrustedWorkspaceRedirectError:
+                        raise
+                    except (ValueError, TypeError, OSError, RuntimeError):
+                        pass
                 normalized, warnings = self._normalize_data_with_warnings(raw)
                 ws = self._resolve_workspace_path(normalized)
+            except _UntrustedWorkspaceRedirectError:
+                raise
             except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError):
                 return False
             self.data = normalized
@@ -4153,6 +4266,8 @@ class FleetConfig:
                 if not isinstance(raw, dict):
                     raise ValueError("fleet.config.json root must be a JSON object")
                 return cls(raw, cfg_path, load_error=load_error)
+            except _UntrustedWorkspaceRedirectError:
+                raise
             except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
                 if allow_backup_recovery:
                     bak = _config_backup_path(cfg_path)
@@ -4170,6 +4285,8 @@ class FleetConfig:
                                 raise ValueError(f"{bak.name} root must be a JSON object")
                             load_error = f"Corrupt {cfg_path.name} ({exc}); recovered from {bak.name}"
                             return cls(bak_raw, cfg_path, load_error=load_error)
+                        except _UntrustedWorkspaceRedirectError:
+                            raise
                         except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError):
                             pass
                 if not allow_corrupt:
@@ -4509,17 +4626,22 @@ class FleetConfig:
         if not val or _CONTROL_CHAR_RE.search(val) or "\x00" in val:
             return ""
         exp = _expand_path_str(val)
+        if not exp or _CONTROL_CHAR_RE.search(exp) or "\x00" in exp:
+            return ""
         if is_unc_or_network_path(val) or is_unc_or_network_path(exp):
             return ""
         default_name = _DEFAULT_TOOL_NAMES.get(key, "")
         is_default = bool(default_name and val.lower().removesuffix(".exe") == default_name)
         p = Path(exp).expanduser()
         has_sep = (os.sep in exp) or ("/" in exp)
-        if has_sep and not p.is_absolute():
+        if (has_sep or key == "elan_home") and not p.is_absolute():
             return ""
-        if is_unc_or_network_path(p) or (p.is_absolute() and is_link_or_junction(p)):
+        if is_unc_or_network_path(p) or (
+            p.is_absolute()
+            and (_path_has_link_component(p) if key == "elan_home" else is_link_or_junction(p))
+        ):
             return ""
-        if not is_default and key != "elan_home" and not is_workspace_trusted_for_plugins(self.paths.root):
+        if not is_default and not self.is_trusted_for_plugins():
             return ""
         return val
 
@@ -4631,28 +4753,44 @@ class FleetConfig:
                         # Map Scoop shim (<scoop>\shims\bash.exe) and Chocolatey shim (<choco>\bin\bash.exe)
                         if par_name == "shims":
                             scoop_bash = fp.parent.parent / "apps" / "git" / "current" / "usr" / "bin" / "bash.exe"
-                            if scoop_bash.is_file() and not is_wsl_bash_path(scoop_bash):
+                            if (
+                                not is_unc_or_network_path(scoop_bash)
+                                and not is_wsl_bash_path(scoop_bash)
+                                and not _path_has_link_component(scoop_bash)
+                                and scoop_bash.is_file()
+                            ):
                                 return str(scoop_bash)
                         elif par_name == "bin" and fp.parent.parent.name.lower() != "usr":
                             choco_bash = fp.parent.parent / "tools" / "git" / "usr" / "bin" / "bash.exe"
-                            if choco_bash.is_file() and not is_wsl_bash_path(choco_bash):
+                            if (
+                                not is_unc_or_network_path(choco_bash)
+                                and not is_wsl_bash_path(choco_bash)
+                                and not _path_has_link_component(choco_bash)
+                                and choco_bash.is_file()
+                            ):
                                 return str(choco_bash)
                             usr_sibling = fp.parent.parent / "usr" / "bin" / "bash.exe"
-                            if usr_sibling.is_file() and not is_wsl_bash_path(usr_sibling):
+                            if (
+                                not is_unc_or_network_path(usr_sibling)
+                                and not is_wsl_bash_path(usr_sibling)
+                                and not _path_has_link_component(usr_sibling)
+                                and usr_sibling.is_file()
+                            ):
                                 return str(usr_sibling)
                     return found
 
         if is_win:
-            # Derive Git Bash relative to configured/discovered git.exe first
+            # Derive Git Bash relative to trusted configured/discovered git.exe first
             with self._lock:
                 tools_raw = self.data.get("tools")
                 raw_cfg_git = str((tools_raw if isinstance(tools_raw, dict) else {}).get("git_bin") or "").strip()
+                trusted_cfg_git = self._trusted_tool_value("git_bin", raw_cfg_git)
             git_bins: list[str] = []
-            if raw_cfg_git and not _CONTROL_CHAR_RE.search(raw_cfg_git) and "\x00" not in raw_cfg_git:
-                exp_git = _expand_path_str(raw_cfg_git)
-                if not is_unc_or_network_path(raw_cfg_git) and not is_unc_or_network_path(exp_git):
+            if trusted_cfg_git:
+                exp_git = _expand_path_str(trusted_cfg_git)
+                if not is_unc_or_network_path(trusted_cfg_git) and not is_unc_or_network_path(exp_git):
                     gp_cfg = Path(exp_git).expanduser()
-                    if gp_cfg.is_absolute() and not is_link_or_junction(gp_cfg) and gp_cfg.is_file():
+                    if gp_cfg.is_absolute() and not _path_has_link_component(gp_cfg) and gp_cfg.is_file():
                         git_bins.append(str(gp_cfg))
             git_bin = self.tool_bin("git_bin", ("git",))
             if git_bin and git_bin not in git_bins:
@@ -4706,7 +4844,12 @@ class FleetConfig:
                 if ck in seen_c:
                     continue
                 seen_c.add(ck)
-                if not is_wsl_bash_path(c) and c.is_file():
+                if (
+                    not is_unc_or_network_path(c)
+                    and not is_wsl_bash_path(c)
+                    and not _path_has_link_component(c)
+                    and c.is_file()
+                ):
                     return str(c)
             # Never fall through to rejected WSL System32\bash.exe on native Windows
             return None
@@ -5039,15 +5182,18 @@ class FleetConfig:
             tools = tools_raw if isinstance(tools_raw, dict) else {}
             raw_elan = str(tools.get("elan_home") or "").strip()
             safe_elan = self._trusted_tool_value("elan_home", raw_elan)
+            trusted_git = self._trusted_tool_value("git_bin", str(tools.get("git_bin") or ""))
+            trusted_gh = self._trusted_tool_value("gh_bin", str(tools.get("gh_bin") or ""))
+            trusted_curl = self._trusted_tool_value("curl_bin", str(tools.get("curl_bin") or ""))
             is_win = sys.platform == "win32"
             lake_names = ("lake.exe", "lake") if is_win else ("lake",)
 
             can_cache = shutil.which is _ORIG_SHUTIL_WHICH
             cache_key = (
                 safe_elan,
-                str(tools.get("git_bin") or ""),
-                str(tools.get("gh_bin") or ""),
-                str(tools.get("curl_bin") or ""),
+                trusted_git,
+                trusted_gh,
+                trusted_curl,
                 env.get("ELAN_HOME", ""),
                 env.get("PATH", ""),
                 str(Path.home()),
@@ -5060,6 +5206,8 @@ class FleetConfig:
                     env["ELAN_HOME"] = elan_home_cached
             else:
                 def _dir_has_lake(bin_dir: Path) -> bool:
+                    if is_unc_or_network_path(bin_dir) or _path_has_link_component(bin_dir):
+                        return False
                     for nm in lake_names:
                         cand_f = bin_dir / nm
                         try:
@@ -5071,20 +5219,26 @@ class FleetConfig:
 
                 def _normalize_elan_home(raw: str) -> Path | None:
                     s = str(raw or "").strip()
-                    if not s:
+                    if not s or _CONTROL_CHAR_RE.search(s) or "\x00" in s:
+                        return None
+                    if is_unc_or_network_path(s):
                         return None
                     expanded = _expand_path_str(s)
-                    if not expanded or is_unc_or_network_path(s) or is_unc_or_network_path(expanded):
+                    if not expanded or _CONTROL_CHAR_RE.search(expanded) or "\x00" in expanded:
+                        return None
+                    if is_unc_or_network_path(expanded):
                         return None
                     p = Path(expanded).expanduser()
-                    if is_unc_or_network_path(p) or is_link_or_junction(p):
+                    if is_unc_or_network_path(p) or not p.is_absolute():
+                        return None
+                    if _path_has_link_component(p):
                         return None
                     try:
                         if p.name.lower() == "bin" and (_dir_has_lake(p) or not (p / "bin").is_dir()):
                             p = p.parent
                     except OSError:
                         pass
-                    if is_link_or_junction(p):
+                    if is_unc_or_network_path(p) or _path_has_link_component(p):
                         return None
                     return p
 
@@ -5123,20 +5277,28 @@ class FleetConfig:
                 elan_home_val: str | None = None
                 if chosen_elan is not None:
                     try:
-                        elan_home_val = str(chosen_elan.resolve())
+                        resolved_elan = chosen_elan.resolve()
+                        elan_home_val = None if is_unc_or_network_path(resolved_elan) else str(resolved_elan)
                     except (OSError, RuntimeError):
                         elan_home_val = str(chosen_elan)
-                    env["ELAN_HOME"] = elan_home_val
-                    prepend.append(str(Path(elan_home_val) / "bin"))
+                    if elan_home_val:
+                        env["ELAN_HOME"] = elan_home_val
+                        prepend.append(str(Path(elan_home_val) / "bin"))
 
                 existing_norm = {
                     os.path.normcase(os.path.normpath(p)).rstrip("\\/")
                     for p in env.get("PATH", "").split(os.pathsep)
                     if p
                 }
-                for key, default_name in (("git_bin", "git"), ("gh_bin", "gh"), ("curl_bin", "curl")):
-                    raw_cfg_tool = str(tools.get(key) or "").strip()
-                    is_explicit = bool(raw_cfg_tool) and raw_cfg_tool.lower().removesuffix(".exe") != default_name
+                for key, default_name, trusted_cfg_tool in (
+                    ("git_bin", "git", trusted_git),
+                    ("gh_bin", "gh", trusted_gh),
+                    ("curl_bin", "curl", trusted_curl),
+                ):
+                    is_explicit = (
+                        bool(trusted_cfg_tool)
+                        and trusted_cfg_tool.lower().removesuffix(".exe") != default_name
+                    )
                     resolved_tool = self.tool_bin(key, (default_name,))
                     if not resolved_tool:
                         continue

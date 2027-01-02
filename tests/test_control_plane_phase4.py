@@ -99,6 +99,7 @@ _ENV_KEYS = (
     "LTS_AGGRESSIVENESS",
     "LTS_FLEET_CONFIG",
     "LTS_FLEET_ALLOW_PLUGINS",
+    "LTS_FLEET_TRUSTED_PLUGIN_ROOTS",
     "OMA_SUBMIT",
     "OMA_SUBMIT_KEY",
     "ELAN_HOME",
@@ -857,8 +858,16 @@ class HygieneAndOverseerPhase4Tests(_Phase4BaseTestCase):
         flag_p = block_external(self.cfg, "waiting for maintenance")
         old_t = time.time() - 120.0
         os.utime(flag_p, (old_t, old_t))
+        # Legacy global env bypass no longer enables probe_cmd without path-scoped trust
+        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}), \
+             contextlib.redirect_stderr(io.StringIO()):
+            r_legacy = check_external_blocker_recovery(self.cfg, state={})
+        self.assertTrue(r_legacy["active"])
+        self.assertIsNone(r_legacy["probe_rc"])
+        self.assertFalse(counter_file.exists())
+
         state: dict = {}
-        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+        with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.ws.resolve())}):
             r1 = check_external_blocker_recovery(self.cfg, state=state)
             check_external_blocker_recovery(self.cfg, state=state)
             check_external_blocker_recovery(self.cfg, state=state)
@@ -1291,7 +1300,8 @@ class McpServerPhase4Tests(_Phase4BaseTestCase):
         ]
         self.cfg.save()
         disp_hook = FleetMcpDispatcher(self.cfg)
-        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+        with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.ws.resolve())}):
+            self.assertTrue(self.cfg.is_trusted_for_plugins())
             is_err_adv, _ = self._call(
                 disp_hook, "fleet_overseer_post_advisory", {"worker": "a", "message": "check proof", "severity": "info"}
             )

@@ -29,7 +29,6 @@ from ..config import (
     file_lock,
     is_link_or_junction,
     is_real_int,
-    is_workspace_trusted_for_plugins,
     reject_json_constant,
     sanitize_error_for_client,
 )
@@ -271,14 +270,14 @@ class HybridBackend:
         # HybridBackend owns multi-node failover & fallback.
         child_opts["fallback_local"] = False
         # Never let untrusted config options bypass workspace plugin trust gating.
-        if "allow_plugins" in child_opts and not is_workspace_trusted_for_plugins(self.cfg.paths.root):
+        if "allow_plugins" in child_opts and not self.cfg.is_trusted_for_plugins():
             child_opts.pop("allow_plugins", None)
         return child_opts
 
     def _fallback_options(self) -> dict[str, Any]:
         opts = dict(self.options)
         opts["fallback_local"] = False
-        if "allow_plugins" in opts and not is_workspace_trusted_for_plugins(self.cfg.paths.root):
+        if "allow_plugins" in opts and not self.cfg.is_trusted_for_plugins():
             opts.pop("allow_plugins", None)
         return opts
 

@@ -5264,3 +5264,246 @@ test("Layout save/reload lifecycle commits reflowed y, isolates hidden harness w
   assert.equal(sb2.document.getElementById("btn-save-layout").classList.contains("is-saved"), false);
   assert.match(sb2.toastTexts().join(" "), /quit.*relaunch LeftToSolve Fleet/i);
 });
+
+test("Settings preserves remote backend.options, honors live #set-backend-fallback toggle, and auto-opens #set-backend-nodes-wrap on local -> ssh", async () => {
+  const prefill = [
+    ["set-local-pace-field", "div"],
+    ["set-local-res-slots-field", "div"],
+    ["set-local-res-reserve-field", "div"],
+    ["set-local-elan-field", "div"],
+    ["set-remote-only-note", "p"],
+    ["set-backend-fallback", "input"],
+    ["set-backend-fallback-wrap", "div"],
+    ["set-backend-nodes-wrap", "details"],
+    ["set-backend-nodes-json", "textarea"],
+    ["set-backend-health-out", "span"],
+    ["btn-test-backend", "button"],
+    ["set-sub-mode", "select"],
+    ["set-sub-ssh-field", "div"],
+  ];
+  const postedBackends = [];
+  const sb = makeSandbox({
+    authToken: "tok-be-opts",
+    prefillElements: prefill,
+    extraTestExports: ["populateSettingsForm"],
+    fetchImpl: async (url, opts = {}) => {
+      if (String(url).includes("/api/wizard/test-backend") && opts.method === "POST") {
+        const body = JSON.parse(opts.body || "{}");
+        postedBackends.push(body.backend);
+        return jsonResponse(200, { ok: true, summary: "Healthy", nodes: [] });
+      }
+      return jsonResponse(200, { ok: true });
+    },
+  });
+
+  const provSel = sb.document.getElementById("set-backend-provider");
+  for (const val of ["local", "ssh", "http", "hybrid"]) {
+    const opt = sb.document.createElement("option");
+    opt.value = val;
+    opt.textContent = val;
+    provSel.appendChild(opt);
+  }
+
+  // 1) HTTP backend with options + fallback_local=false: live #set-backend-fallback toggle takes precedence and strips stale options.fallback_local
+  const httpSettings = {
+    has_config: true,
+    config_version: "ver-http-1",
+    uses_local_compute: false,
+    config: {
+      schema_version: 2,
+      pools: [{ name: "default", harness: "codex", workers: 2, tier: "any" }],
+      backend: {
+        provider: "http",
+        fallback_local: false,
+        nodes: [],
+        options: {
+          url: "http://127.0.0.1:8790",
+          has_token: true,
+          fallback_local: false,
+          custom_timeout: 45,
+        },
+      },
+    },
+  };
+  sb.exports.state.settings = httpSettings;
+  sb.exports.populateSettingsForm(httpSettings);
+  assert.equal(sb.exports.isSettingsRemoteOnly(), true);
+  assert.equal(sb.document.getElementById("set-backend-fallback").checked, false);
+
+  // Flip #set-backend-fallback live to true -> isSettingsRemoteOnly updates immediately, payload & testBackendHealth preserve options and drop stale options.fallback_local
+  sb.document.getElementById("set-backend-fallback").checked = true;
+  sb.exports.syncLocalOnlyControlsVisibility();
+  assert.equal(sb.exports.isSettingsRemoteOnly(), false);
+  assert.equal(sb.document.getElementById("set-local-pace-field").classList.contains("hidden"), false);
+
+  const httpPayload = sb.exports.readSettingsFormPayload();
+  assert.ok(httpPayload);
+  assert.equal(httpPayload.backend.provider, "http");
+  assert.equal(httpPayload.backend.fallback_local, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(httpPayload.backend.options)), {
+    url: "http://127.0.0.1:8790",
+    token: "[REDACTED]",
+    custom_timeout: 45,
+  });
+
+  await sb.exports.testBackendHealth();
+  assert.equal(postedBackends.length, 1);
+  assert.equal(postedBackends[0].fallback_local, true);
+  assert.deepEqual(postedBackends[0].options, {
+    url: "http://127.0.0.1:8790",
+    token: "[REDACTED]",
+    custom_timeout: 45,
+  });
+
+  // 2) SSH and Hybrid preserve backend.options across readSettingsFormPayload and testBackendHealth
+  for (const [prov, optsObj, nodesArr] of [
+    ["ssh", { host: "worker@example.com", remote_fc_dir: "/opt/fc", connect_timeout_sec: 15 }, []],
+    [
+      "hybrid",
+      { slot_wait_timeout_sec: 120 },
+      [
+        { id: "local", transport: "local", tags: ["default"] },
+        { id: "r1", transport: "ssh", host: "worker@example.com" },
+      ],
+    ],
+  ]) {
+    const st = {
+      has_config: true,
+      config_version: `ver-${prov}`,
+      uses_local_compute: prov === "hybrid",
+      config: {
+        schema_version: 2,
+        pools: [{ name: "default", harness: "codex", workers: 2, tier: "any" }],
+        backend: { provider: prov, fallback_local: true, nodes: nodesArr, options: optsObj },
+      },
+    };
+    sb.exports.state.settings = st;
+    sb.exports.populateSettingsForm(st);
+    const pl = sb.exports.readSettingsFormPayload();
+    assert.ok(pl);
+    assert.deepEqual(JSON.parse(JSON.stringify(pl.backend.options)), optsObj);
+    await sb.exports.testBackendHealth();
+    assert.deepEqual(postedBackends[postedBackends.length - 1].options, optsObj);
+  }
+
+  // 3) Switching local -> ssh with empty nodes auto-opens #set-backend-nodes-wrap and shows SSH node hint
+  const localSettings = {
+    has_config: true,
+    config_version: "ver-local-1",
+    uses_local_compute: true,
+    config: {
+      schema_version: 2,
+      pools: [{ name: "default", harness: "codex", workers: 2, tier: "any" }],
+      backend: { provider: "local", fallback_local: true, nodes: [], options: {} },
+    },
+  };
+  sb.exports.state.settings = localSettings;
+  sb.exports.populateSettingsForm(localSettings);
+  const nodesWrap = sb.document.getElementById("set-backend-nodes-wrap");
+  assert.equal(nodesWrap.open, false);
+
+  provSel.value = "ssh";
+  sb.document.getElementById("set-backend-nodes-json").value = "[]";
+  sb.exports.syncLocalOnlyControlsVisibility();
+  assert.equal(nodesWrap.classList.contains("hidden"), false);
+  assert.equal(nodesWrap.open, true);
+  const hintEl = sb.document.getElementById("set-backend-nodes-hint");
+  assert.ok(hintEl);
+  assert.equal(hintEl.classList.contains("hidden"), false);
+  assert.match(hintEl.textContent, /"transport":"ssh"/);
+});
+
+test("Settings preserves backend.nodes on default local saves and clears nodes when switching ssh -> local", async () => {
+  const prefill = [
+    ["set-backend-fallback", "input"],
+    ["set-backend-fallback-wrap", "div"],
+    ["set-backend-nodes-wrap", "details"],
+    ["set-backend-nodes-json", "textarea"],
+    ["set-backend-health-out", "span"],
+    ["btn-test-backend", "button"],
+  ];
+  const postedBackends = [];
+  const sb = makeSandbox({
+    authToken: "tok-local-nodes",
+    prefillElements: prefill,
+    extraTestExports: ["populateSettingsForm"],
+    fetchImpl: async (url, opts = {}) => {
+      if (String(url).includes("/api/wizard/test-backend") && opts.method === "POST") {
+        postedBackends.push(JSON.parse(opts.body || "{}").backend);
+        return jsonResponse(200, { ok: true, summary: "Healthy", nodes: [] });
+      }
+      return jsonResponse(200, { ok: true });
+    },
+  });
+
+  const provSel = sb.document.getElementById("set-backend-provider");
+  for (const val of ["local", "ssh"]) {
+    const opt = sb.document.createElement("option");
+    opt.value = val;
+    opt.textContent = val;
+    provSel.appendChild(opt);
+  }
+
+  // Default local workspace with explicit single local node preserves backend.nodes (never resets to [])
+  const defaultLocalNodes = [{ id: "local", transport: "local", tags: ["default"] }];
+  const localSettings = {
+    has_config: true,
+    config_version: "ver-loc-nodes",
+    uses_local_compute: true,
+    config: {
+      schema_version: 2,
+      pools: [{ name: "default", harness: "codex", workers: 2, tier: "any" }],
+      backend: {
+        provider: "local",
+        fallback_local: true,
+        nodes: defaultLocalNodes,
+        options: {},
+      },
+    },
+  };
+  sb.exports.state.settings = localSettings;
+  sb.exports.populateSettingsForm(localSettings);
+
+  const localPayload = sb.exports.readSettingsFormPayload();
+  assert.ok(localPayload);
+  assert.equal(localPayload.backend.provider, "local");
+  assert.deepEqual(JSON.parse(JSON.stringify(localPayload.backend.nodes)), defaultLocalNodes);
+
+  await sb.exports.testBackendHealth();
+  assert.equal(postedBackends.length, 1);
+  assert.deepEqual(postedBackends[0].nodes, defaultLocalNodes);
+
+  // Switching ssh -> local clears remote nodes to [] and resets options to {}
+  const sshSettings = {
+    has_config: true,
+    config_version: "ver-ssh-to-local",
+    uses_local_compute: false,
+    config: {
+      schema_version: 2,
+      pools: [{ name: "default", harness: "codex", workers: 2, tier: "any" }],
+      backend: {
+        provider: "ssh",
+        fallback_local: false,
+        nodes: [{ id: "remote-1", transport: "ssh", host: "worker@example.com" }],
+        options: { host: "worker@example.com" },
+      },
+    },
+  };
+  sb.exports.state.settings = sshSettings;
+  sb.exports.populateSettingsForm(sshSettings);
+  provSel.value = "local";
+  sb.exports.syncLocalOnlyControlsVisibility();
+
+  const switchedPayload = sb.exports.readSettingsFormPayload();
+  assert.ok(switchedPayload);
+  assert.equal(switchedPayload.backend.provider, "local");
+  assert.equal(switchedPayload.backend.fallback_local, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(switchedPayload.backend.nodes)), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(switchedPayload.backend.options)), {});
+
+  await sb.exports.testBackendHealth();
+  assert.equal(postedBackends.length, 2);
+  assert.equal(postedBackends[1].provider, "local");
+  assert.deepEqual(postedBackends[1].nodes, []);
+  assert.deepEqual(postedBackends[1].options, {});
+});

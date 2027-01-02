@@ -1021,6 +1021,151 @@ def idle_exit_backoff_remaining_sec(
 
 
 _AUTH_RECOVERABLE_PAUSE_RE = re.compile(r"(?i)(?:quota|rate|429|cooldown|auth|token)")
+_HYGIENE_STATE_FILENAME = ".hygiene_state.json"
+_HYGIENE_STATE_LOCK_NAME = ".hygiene_state.lock"
+_HYGIENE_STATE_LOCK_TIMEOUT_SEC = 5.0
+
+
+def _normalize_auth_sha_map(raw: Any, *, default_harness: str = "codex") -> dict[str, str]:
+    """Normalize `last_synced_auth_sha` / `last_handled_auth_sha` to `dict[str, str]` keyed by harness."""
+    out: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            hk = str(k or "").strip().lower()
+            sv = str(v or "").strip() if isinstance(v, str) else ""
+            if hk and sv:
+                out[hk] = sv
+    elif isinstance(raw, str):
+        sv = raw.strip()
+        hk = str(default_harness or "codex").strip().lower()
+        if hk and sv:
+            out[hk] = sv
+    return out
+
+
+def _read_codex_synced_auth_sha(cfg: FleetConfig) -> str:
+    """Return `source_sha256` from `<codex_fleet>/.auth_sync_meta.json` if readable and safe."""
+    try:
+        codex_home = fleet_codex_home_dir(cfg)
+        if is_link_or_junction(codex_home):
+            return ""
+        meta_path = codex_home / ".auth_sync_meta.json"
+        if is_link_or_junction(meta_path) or not meta_path.is_file():
+            return ""
+        meta = _read_json_record(meta_path)
+        if isinstance(meta, dict):
+            return str(meta.get("source_sha256") or "").strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def _clear_hygiene_auth_waiting_state(
+    cfg: FleetConfig,
+    harness: str,
+    matched_pools: Collection[str],
+    *,
+    synced_sha: str = "",
+) -> tuple[list[str], str]:
+    """Atomically clear `auth_waiting_pools` entries for `harness` in `claims/.hygiene_state.json`.
+
+    Uses `claims/.hygiene_state.lock`, preserves all unrelated hygiene state fields, and records
+    `last_synced_auth_sha` when available.
+    """
+    h = str(harness or "").strip().lower()
+    matched_set = {str(p or "").strip().lower() for p in matched_pools if str(p or "").strip()}
+    sha_val = str(synced_sha or "").strip()
+    claims_dir = cfg.paths.claims_dir
+    if is_link_or_junction(claims_dir):
+        return [], ""
+    state_path = claims_dir / _HYGIENE_STATE_FILENAME
+    lock_path = claims_dir / _HYGIENE_STATE_LOCK_NAME
+    if is_link_or_junction(state_path) or is_link_or_junction(lock_path):
+        return [], ""
+    if not state_path.is_file() and not sha_val:
+        return [], ""
+    try:
+        claims_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return [], ""
+
+    cleared_pools: list[str] = []
+    recorded_sha = ""
+    try:
+        with file_lock(lock_path, timeout_sec=_HYGIENE_STATE_LOCK_TIMEOUT_SEC) as have_lock:
+            if not have_lock:
+                _LOG.warning(
+                    "Timed out acquiring %s while clearing auth_waiting_pools for %s",
+                    _HYGIENE_STATE_LOCK_NAME,
+                    h,
+                )
+                return [], ""
+            if is_link_or_junction(state_path):
+                return [], ""
+            if state_path.is_file():
+                try:
+                    parsed = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, json.JSONDecodeError, ValueError):
+                    return [], ""
+                if not isinstance(parsed, dict):
+                    return [], ""
+                st_obj = dict(parsed)
+            else:
+                st_obj = {}
+
+            state_changed = False
+            raw_aw = st_obj.get("auth_waiting_pools")
+            if isinstance(raw_aw, dict):
+                new_aw = dict(raw_aw)
+                for aw_k, aw_v in list(new_aw.items()):
+                    aw_pool = str(aw_k).strip().lower()
+                    aw_harness = (
+                        str(aw_v.get("harness") or "").strip().lower()
+                        if isinstance(aw_v, dict)
+                        else ""
+                    )
+                    if aw_pool in matched_set or (h and aw_harness == h):
+                        new_aw.pop(aw_k, None)
+                        cleared_pools.append(aw_pool or str(aw_k))
+                if cleared_pools:
+                    st_obj["auth_waiting_pools"] = new_aw
+                    state_changed = True
+
+            if "last_handled_auth_sha" in st_obj and isinstance(st_obj.get("last_handled_auth_sha"), str):
+                migrated_handled = _normalize_auth_sha_map(st_obj.get("last_handled_auth_sha"))
+                if migrated_handled:
+                    st_obj["last_handled_auth_sha"] = migrated_handled
+                else:
+                    st_obj.pop("last_handled_auth_sha", None)
+                state_changed = True
+
+            if sha_val and h:
+                existing_raw = st_obj.get("last_synced_auth_sha")
+                updated_map = _normalize_auth_sha_map(existing_raw)
+                if (
+                    updated_map.get(h) != sha_val
+                    or not isinstance(existing_raw, dict)
+                    or updated_map != existing_raw
+                ):
+                    updated_map[h] = sha_val
+                    st_obj["last_synced_auth_sha"] = updated_map
+                    state_changed = True
+                recorded_sha = sha_val
+            elif "last_synced_auth_sha" in st_obj and isinstance(st_obj.get("last_synced_auth_sha"), str):
+                migrated_synced = _normalize_auth_sha_map(st_obj.get("last_synced_auth_sha"))
+                if migrated_synced:
+                    st_obj["last_synced_auth_sha"] = migrated_synced
+                else:
+                    st_obj.pop("last_synced_auth_sha", None)
+                state_changed = True
+
+            if state_changed:
+                rendered = json.dumps(st_obj, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+                atomic_write_text(state_path, rendered)
+    except (OSError, ValueError, TypeError) as exc:
+        _LOG.warning("Failed updating %s for %s auth recovery: %s", _HYGIENE_STATE_FILENAME, h, exc)
+        return [], ""
+    return cleared_pools, recorded_sha
 
 
 def clear_harness_auth_recovery_state(
@@ -1028,8 +1173,9 @@ def clear_harness_auth_recovery_state(
     harness: str,
     *,
     reason: str = "auth_switched",
+    auth_sha: str = "",
 ) -> dict[str, Any]:
-    """Clear old-account cooldowns and quota/auth-triggered pool pauses for `harness` (never manual pauses)."""
+    """Clear old-account cooldowns, quota/auth pauses, and hygiene `auth_waiting_pools` for `harness`."""
     from ..claims import clear_worker_cooldown
 
     h = str(harness or "").strip().lower()
@@ -1056,6 +1202,15 @@ def clear_harness_auth_recovery_state(
             if _AUTH_RECOVERABLE_PAUSE_RE.search(p_reason):
                 if clear_pool_paused(cfg, p_name):
                     unpaused_pools.append(p_name)
+    resolved_sha = str(auth_sha or "").strip()
+    if not resolved_sha and h == "codex":
+        resolved_sha = _read_codex_synced_auth_sha(cfg)
+    cleared_auth_waiting, recorded_sha = _clear_hygiene_auth_waiting_state(
+        cfg,
+        h,
+        matched_pools,
+        synced_sha=resolved_sha,
+    )
     try:
         log_event(
             cfg,
@@ -1066,6 +1221,7 @@ def clear_harness_auth_recovery_state(
             reason=str(reason)[:160],
             cleared_cooldowns=cleared_cooldowns,
             unpaused_pools=unpaused_pools,
+            cleared_auth_waiting=cleared_auth_waiting,
             pools=matched_pools,
         )
     except Exception:
@@ -1074,6 +1230,8 @@ def clear_harness_auth_recovery_state(
         "harness": h,
         "cleared_cooldowns": cleared_cooldowns,
         "unpaused_pools": unpaused_pools,
+        "cleared_auth_waiting": cleared_auth_waiting,
+        "last_synced_auth_sha": recorded_sha,
         "pools": matched_pools,
     }
 
@@ -4095,11 +4253,58 @@ def _resolve_overseer_pool_defaults(cfg: FleetConfig, harness: str) -> tuple[str
 
 
 def _read_hygiene_state_readonly(cfg: FleetConfig) -> dict[str, Any]:
-    st_path = cfg.paths.claims_dir / ".hygiene_state.json"
+    st_path = cfg.paths.claims_dir / _HYGIENE_STATE_FILENAME
     if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(st_path) or not st_path.is_file():
         return {}
     rec = _read_json_record(st_path)
-    return rec if isinstance(rec, dict) else {}
+    if not isinstance(rec, dict):
+        return {}
+    out = dict(rec)
+    for key in ("last_synced_auth_sha", "last_handled_auth_sha"):
+        if key in out:
+            out[key] = _normalize_auth_sha_map(out[key])
+    return out
+
+
+def _worker_recorded_exit_code(we: dict[str, Any]) -> int | None:
+    """Return the recorded integer exit code for a pool worker entry, or None if unavailable."""
+    for rc_key in ("exit_code", "last_rc", "returncode"):
+        rv = we.get(rc_key)
+        if isinstance(rv, int) and not isinstance(rv, bool):
+            return rv
+    rec_raw = str(we.get("record_path") or "").strip()
+    if rec_raw:
+        rec_p = Path(rec_raw)
+        if not is_link_or_junction(rec_p) and rec_p.is_file():
+            rec_obj = _read_json_record(rec_p)
+            if isinstance(rec_obj, dict):
+                for rc_key in ("exit_code", "last_rc", "returncode"):
+                    rv = rec_obj.get(rc_key)
+                    if isinstance(rv, int) and not isinstance(rv, bool):
+                        return rv
+    return None
+
+
+def _is_crashed_dead_worker(we: dict[str, Any]) -> bool:
+    """Return True only for dead workers with genuinely crashed/stale non-zero exit records."""
+    raw_ec = _worker_recorded_exit_code(we)
+    if raw_ec == 0:
+        return False
+    return bool(we.get("stale")) or (raw_ec is not None and raw_ec != 0)
+
+
+def _codex_auth_wait_superseded(cfg: FleetConfig, entry: Any) -> bool:
+    """Return True if a Codex `auth_waiting_pools` entry's `failed_sha` is superseded by synced auth."""
+    if not isinstance(entry, dict):
+        return False
+    failed_sha = str(entry.get("failed_sha") or "").strip()
+    if not failed_sha:
+        return False
+    meta_sha = _read_codex_synced_auth_sha(cfg)
+    if not meta_sha or meta_sha == failed_sha:
+        return False
+    codex_auth = fleet_codex_home_dir(cfg) / "auth.json"
+    return not is_link_or_junction(codex_auth) and codex_auth.is_file()
 
 
 def _overseer_source_account_groups(cfg: FleetConfig, runner_harness: str) -> set[str]:
@@ -4145,8 +4350,11 @@ def _matching_pools_blocked_status(cfg: FleetConfig, runner_harness: str) -> tup
             blocked_reasons.append(f"{p_name}:paused")
             continue
         if p_name in auth_waiting:
-            blocked_reasons.append(f"{p_name}:auth_waiting")
-            continue
+            if rh == "codex" and _codex_auth_wait_superseded(cfg, auth_waiting.get(p_name)):
+                pass
+            else:
+                blocked_reasons.append(f"{p_name}:auth_waiting")
+                continue
         cd = _read_active_cooldown(cd_dir / f"pool_{p_name}.json", now) if cd_dir.is_dir() else None
         if cd is not None:
             rem = float(cd.get("remaining_sec") or 0.0)
@@ -4834,14 +5042,20 @@ def run_overseer_loop(
                         auth_sync_fail_count = 0
                         last_failed_auth_sha = ""
                         auth_sync_backoff_until = 0.0
+                        synced_auth_sha = str(sync_res.get("source_sha256") or auth_cur_sha or "").strip()
                         try:
                             clear_harness_auth_recovery_state(
                                 cur_cfg,
                                 eff_runner,
                                 reason="codex_auth_switched",
+                                auth_sha=synced_auth_sha,
                             )
-                        except Exception:
-                            pass
+                        except Exception as clr_exc:
+                            _LOG.warning(
+                                "Failed clearing auth recovery state for %s: %s",
+                                eff_runner,
+                                clr_exc,
+                            )
                         consecutive_failures = 0
                         logged_blocked_reason = ""
                         _update_overseer_cycle_record(rec_path, auth_waiting=False, auth_error="")
@@ -4905,26 +5119,30 @@ def run_overseer_loop(
                         if not p_name:
                             continue
                         auth_recovered = auth_just_synced or (wake_reason == "auth_switched")
-                        if (p_name in auth_waiting_map) and not auth_recovered:
+                        if (
+                            p_name in auth_waiting_map
+                            and not auth_recovered
+                            and not (eff_runner == "codex" and _codex_auth_wait_superseded(cur_cfg, auth_waiting_map.get(p_name)))
+                        ):
                             continue
                         w_list = [we for we in (pe.get("workers") or []) if isinstance(we, dict)]
                         dead_ws = [we for we in w_list if not we.get("running") and not we.get("cooling_down")]
                         if not dead_ws:
                             continue
-                        should_revive_here = (
-                            auth_recovered
-                            or bool(wake_reason)
-                            or int(pe.get("running_count") or 0) > 0
-                            or any(bool(we.get("stale")) for we in dead_ws)
-                        )
+                        crashed_dead_ws = [we for we in dead_ws if _is_crashed_dead_worker(we)]
+                        # Never revive stopped pools on unrelated wakes, cleanly stopped workers, or clean rc=0 exits.
+                        should_revive_here = auth_recovered or bool(crashed_dead_ws)
                         if not should_revive_here:
                             continue
                         stop_pool_scan = False
                         revivable_ids: list[str] = []
                         if not auth_recovered:
-                            for we in dead_ws:
+                            for we in crashed_dead_ws:
                                 wid = str(we.get("worker") or "").strip().lower()
                                 if not wid:
+                                    continue
+                                raw_ec = _worker_recorded_exit_code(we)
+                                if raw_ec == 0:
                                     continue
                                 # Honor persisted crash-loop restart backoff from hygiene state.
                                 r_hist = restarts_map.get(f"{p_name}:{wid}") or restarts_map.get(wid)
@@ -4932,8 +5150,7 @@ def run_overseer_loop(
                                     next_ok = r_hist.get("next_allowed_epoch")
                                     if isinstance(next_ok, (int, float)) and not isinstance(next_ok, bool) and float(next_ok) > now_wall:
                                         continue
-                                raw_ec = we.get("exit_code")
-                                inspect_rc = int(raw_ec) if isinstance(raw_ec, int) and not isinstance(raw_ec, bool) else 1
+                                inspect_rc = raw_ec if raw_ec is not None else 1
                                 lp_raw = str(we.get("log_path") or "").strip()
                                 if lp_raw:
                                     lp = Path(lp_raw)
@@ -4969,6 +5186,7 @@ def run_overseer_loop(
                                 str(we.get("worker") or "").strip().lower()
                                 for we in dead_ws
                                 if str(we.get("worker") or "").strip()
+                                and _worker_recorded_exit_code(we) != 0
                             ]
                         if stop_pool_scan or not revivable_ids:
                             continue
@@ -5013,6 +5231,20 @@ def run_overseer_loop(
                             log_path,
                             f"\n=== lts-fleet overseer auth sync warning @ {utc_now_iso()} | harness={eff_runner} err={redact_text_secrets(str(sync_pre['auth_error']))} ===\n",
                         )
+                    elif sync_pre.get("auth_updated"):
+                        try:
+                            clear_harness_auth_recovery_state(
+                                cur_cfg,
+                                eff_runner,
+                                reason="codex_auth_switched",
+                                auth_sha=str(sync_pre.get("source_sha256") or ""),
+                            )
+                        except Exception as clr_exc:
+                            _LOG.warning(
+                                "Failed clearing auth recovery state after pre-launch sync for %s: %s",
+                                eff_runner,
+                                clr_exc,
+                            )
                 if not bundle["command"] or not bundle["binary_available"]:
                     consecutive_failures += 1
                     wait_bin = min(_MAX_BACKOFF_SEC, max(60, int(interval_sec)) * (2 ** min(consecutive_failures - 1, 4)))

@@ -38,6 +38,7 @@ from .claims import (
     clear_worker_cooldown,
     get_active_cooldowns,
     halt_state,
+    is_claim_lock_active,
     is_reduction_id,
     list_active_locks,
     match_transient_skip_reason,
@@ -121,6 +122,7 @@ from .overseer import (
     validate_config,
 )
 from .rescue import (
+    _DEFAULT_RESCUE_PRUNE_HOURS,
     create_rescue_bundle,
     get_rescue_bundle,
     list_rescue_bundles,
@@ -1519,9 +1521,13 @@ def _cmd_audit_statement(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
 def _cmd_rescue(cfg: FleetConfig, args: argparse.Namespace) -> int:
     action = args.action
-    if action in ("list", "prune") and getattr(args, "target", ""):
-        print(f"ERROR: unexpected positional argument {args.target!r} for `rescue {action}`.", file=sys.stderr)
-        return 2
+    if action in ("list", "prune") and str(getattr(args, "target", "") or "").strip():
+        return _emit_cli_error(
+            args,
+            f"unexpected positional argument {args.target!r} for `rescue {action}`.",
+            code="unexpected_argument",
+            rc=2,
+        )
 
     if action == "list":
         inc_claimed = bool(args.include_claimed or args.all)
@@ -1545,10 +1551,27 @@ def _cmd_rescue(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0
 
     if action == "show":
-        pid = (args.problem or getattr(args, "target", "") or "").strip()
-        if not pid:
-            print("ERROR: --problem is required for `rescue show`.", file=sys.stderr)
-            return 2
+        prob_opt = str(getattr(args, "problem", "") or "").strip()
+        pos_target = str(getattr(args, "target", "") or "").strip()
+        if prob_opt and pos_target:
+            return _emit_cli_error(
+                args,
+                f"cannot specify both --problem ({prob_opt!r}) and positional target ({pos_target!r}) for `rescue show`.",
+                code="conflicting_target",
+                rc=2,
+            )
+        raw_pid = prob_opt or pos_target
+        if not raw_pid:
+            return _emit_cli_error(
+                args,
+                "--problem is required for `rescue show`.",
+                code="missing_problem",
+                rc=2,
+            )
+        try:
+            pid = validate_problem_id(raw_pid)
+        except ValueError as exc:
+            return _emit_cli_error(args, str(exc), code="invalid_problem_id", rc=2)
         bundle = get_rescue_bundle(cfg, pid)
         if bundle is None:
             if args.json:
@@ -1580,28 +1603,148 @@ def _cmd_rescue(cfg: FleetConfig, args: argparse.Namespace) -> int:
         return 0
 
     if action == "resolve":
-        pid = (args.problem or getattr(args, "target", "") or "").strip()
-        if not pid:
-            print("ERROR: --problem is required for `rescue resolve`.", file=sys.stderr)
-            return 2
-        ok = resolve_rescue_bundle(cfg, pid, status=args.status, worker=args.worker)
+        prob_opt = str(getattr(args, "problem", "") or "").strip()
+        pos_target = str(getattr(args, "target", "") or "").strip()
+        if prob_opt and pos_target:
+            return _emit_cli_error(
+                args,
+                f"cannot specify both --problem ({prob_opt!r}) and positional target ({pos_target!r}) for `rescue resolve`.",
+                code="conflicting_target",
+                rc=2,
+            )
+        raw_pid = prob_opt or pos_target
+        if not raw_pid:
+            return _emit_cli_error(
+                args,
+                "--problem is required for `rescue resolve`.",
+                code="missing_problem",
+                rc=2,
+            )
+        try:
+            pid = validate_problem_id(raw_pid)
+        except ValueError as exc:
+            return _emit_cli_error(args, str(exc), code="invalid_problem_id", rc=2)
+        force = bool(getattr(args, "force", False))
+        try:
+            ok = resolve_rescue_bundle(
+                cfg,
+                pid,
+                status=args.status,
+                worker=args.worker,
+                force=force,
+            )
+        except ValueError as exc:
+            return _emit_cli_error(args, str(exc), code="invalid_argument", rc=2)
+        if ok:
+            if args.json:
+                _print_json({"ok": True, "problem_id": pid, "status": args.status, "forced": force})
+            else:
+                print(f"RESCUE_RESOLVED: {pid} -> {args.status}")
+            return 0
+        existing = get_rescue_bundle(cfg, pid)
+        rescue_json_exists = existing is not None
+        if not rescue_json_exists:
+            try:
+                rj = ensure_contained_path(
+                    cfg.paths.rescue_dir / f"{pid}.json",
+                    cfg.paths.rescue_dir,
+                    allow_missing=True,
+                )
+                rescue_json_exists = rj.is_file() and not is_link_or_junction(rj)
+            except (OSError, ValueError):
+                rescue_json_exists = False
+        if rescue_json_exists:
+            claimed_by = str((existing or {}).get("claimed_by") or "").strip()
+            bundle_status = str((existing or {}).get("status") or "").strip().lower()
+            lock_owner = ""
+            ov_cfg = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
+            raw_stale_min = ov_cfg.get("claim_stale_minutes", 60.0)
+            if isinstance(raw_stale_min, bool) or not isinstance(raw_stale_min, (int, float)) or not math.isfinite(float(raw_stale_min)) or float(raw_stale_min) <= 0.0:
+                stale_sec = 3600.0
+            else:
+                stale_sec = float(raw_stale_min) * 60.0
+            if is_claim_lock_active(cfg, pid, stale_sec=stale_sec):
+                try:
+                    lock_file = ensure_contained_path(
+                        cfg.paths.claims_dir / f"{pid}.lock",
+                        cfg.paths.claims_dir,
+                        allow_missing=True,
+                    )
+                    if lock_file.is_file() and not is_link_or_junction(lock_file):
+                        lmeta = read_lock_meta(lock_file)
+                        lock_owner = str(lmeta.get("solver") or lmeta.get("worker") or "").strip()
+                except (OSError, ValueError):
+                    lock_owner = ""
+            if bundle_status == "claimed" and claimed_by:
+                detail = f"bundle is currently claimed by worker {claimed_by!r}"
+            elif lock_owner:
+                detail = f"active claim lock is held by worker {lock_owner!r}"
+            else:
+                detail = "bundle is protected by an active claim or lock"
+            msg = f"RESCUE_RESOLVE_REFUSED: refused to resolve {pid} ({detail}); pass --force to override."
+            if args.json:
+                _print_json(
+                    {
+                        "ok": False,
+                        "problem_id": pid,
+                        "status": args.status,
+                        "error": "resolve_refused",
+                        "message": msg,
+                        "claimed_by": claimed_by,
+                        "lock_owner": lock_owner,
+                    }
+                )
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return 1
         if args.json:
-            _print_json({"ok": ok, "problem_id": pid, "status": args.status})
-        elif ok:
-            print(f"RESCUE_RESOLVED: {pid} -> {args.status}")
+            _print_json({"ok": False, "problem_id": pid, "status": args.status, "error": "not_found"})
         else:
             print(f"NOT_FOUND: no rescue bundle for {pid}", file=sys.stderr)
-        return 0 if ok else 1
+        return 1
 
     if action == "prune":
         if not math.isfinite(args.hours) or args.hours <= 0.0:
-            print("ERROR: --hours must be a finite number strictly greater than 0.", file=sys.stderr)
-            return 2
-        pruned = prune_stale_rescues(cfg, max_age_hours=args.hours)
+            return _emit_cli_error(
+                args,
+                "--hours must be a finite number strictly greater than 0.",
+                code="invalid_hours",
+                rc=2,
+            )
+        force = bool(getattr(args, "force", False))
+        dry_run = bool(getattr(args, "dry_run", False))
+        defect_only = bool(getattr(args, "defect_only", False))
+        if args.hours < 1.0 and not force:
+            return _emit_cli_error(
+                args,
+                f"--hours={args.hours:g} is below the 1.0h safety floor and could wipe recent rescue bundles; "
+                "pass --force to override (and pair with --dry-run to preview first).",
+                code="hours_below_floor",
+                rc=2,
+            )
+        pruned = prune_stale_rescues(
+            cfg,
+            max_age_hours=args.hours,
+            defect_only=defect_only,
+            dry_run=dry_run,
+        )
         if args.json:
-            _print_json({"pruned": pruned, "max_age_hours": args.hours})
+            _print_json(
+                {
+                    "ok": True,
+                    "pruned": 0 if dry_run else pruned,
+                    "would_prune": pruned if dry_run else 0,
+                    "max_age_hours": args.hours,
+                    "dry_run": dry_run,
+                    "defect_only": defect_only,
+                }
+            )
             return 0
-        print(f"Pruned {pruned} stale rescue bundle(s) older than {args.hours}h.")
+        scope = " defect-flagged" if defect_only else ""
+        if dry_run:
+            print(f"DRY_RUN: would prune {pruned}{scope} stale rescue bundle(s) older than {args.hours}h.")
+        else:
+            print(f"Pruned {pruned}{scope} stale rescue bundle(s) older than {args.hours}h.")
         return 0
 
     return 2
@@ -4059,7 +4202,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_rsc.add_argument("--problem", default="", help="Problem ID (required for show/resolve)")
     p_rsc.add_argument("--status", choices=("solved", "abandoned"), default="solved", help="Resolution status (default: solved)")
     p_rsc.add_argument("--worker", default="", help="Optional worker ID attributing resolution")
-    p_rsc.add_argument("--hours", type=float, default=72.0, help="Max age in hours for prune (default: 72.0)")
+    p_rsc.add_argument(
+        "--hours",
+        type=float,
+        default=_DEFAULT_RESCUE_PRUNE_HOURS,
+        help=f"Max age in hours for prune (default: {_DEFAULT_RESCUE_PRUNE_HOURS})",
+    )
+    p_rsc.add_argument("--dry-run", action="store_true", help="Preview stale rescues that would be pruned without deleting files")
+    p_rsc.add_argument("--defect-only", action="store_true", help="Only prune rescue bundles with a verified objective defect")
+    p_rsc.add_argument("--force", action="store_true", help="Force resolve across active claims/locks or allow prune with --hours < 1.0")
     p_rsc.add_argument("--include-claimed", action="store_true", help="Include claimed bundles in list")
     p_rsc.add_argument("--include-closed", action="store_true", help="Include solved/abandoned bundles in list")
     p_rsc.add_argument("--all", action="store_true", help="Include claimed and closed bundles in list")

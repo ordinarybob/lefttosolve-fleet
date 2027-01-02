@@ -74,6 +74,7 @@ _ENV_KEYS = (
     "LTS_WORKER_TOKEN",
     "LTS_UI_PREFS_PATH",
     "LTS_FLEET_ALLOW_PLUGINS",
+    "LTS_FLEET_TRUSTED_PLUGIN_ROOTS",
 )
 
 
@@ -346,7 +347,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         res_untrusted = svc.save_settings(payload_local)
         self.assertFalse(res_untrusted["ok"], res_untrusted)
         self.assertIn("overseer.nudge_command_argv", res_untrusted.get("errors") or {})
-        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+        with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.ws.resolve())}):
             res_local = svc.save_settings(payload_local)
         self.assertTrue(res_local["ok"], res_local)
         self.assertEqual(res_local["config"]["schema_version"], 2)
@@ -3352,27 +3353,44 @@ class GuiAndPackagingTests(unittest.TestCase):
         if sys.platform != "win32":
             os.chmod(fake_lake, 0o755)
 
+        # Untrusted workspace must not honor custom elan_home override
         st, _, raw = client.request(
             "GET",
             "/api/doctor?elan_home=" + urllib.parse.quote(str(custom_tools_parent / ".tools")),
             headers={"X-LTS-Token": tok},
         )
         self.assertEqual(st, 200, raw)
-        doc_elan = json.loads(raw)
-        self.assertTrue(doc_elan["has_local_lake"], doc_elan)
-        self.assertEqual(Path(doc_elan["elan_home"]).resolve(), (custom_tools_parent / ".tools" / "elan").resolve())
-        self.assertEqual(doc_elan["elan_override_error"], "")
+        doc_untrusted = json.loads(raw)
+        self.assertIn("untrusted", doc_untrusted["elan_override_error"].lower(), doc_untrusted)
+        if doc_untrusted.get("elan_home"):
+            self.assertNotEqual(
+                Path(doc_untrusted["elan_home"]).resolve(),
+                (custom_tools_parent / ".tools" / "elan").resolve(),
+            )
 
-        empty_dir = ws_dir.parent / "no_elan_here"
-        empty_dir.mkdir(exist_ok=True)
-        st, _, raw = client.request(
-            "GET",
-            "/api/doctor?elan_home=" + urllib.parse.quote(str(empty_dir)),
-            headers={"X-LTS-Token": tok},
-        )
-        self.assertEqual(st, 200, raw)
-        doc_empty = json.loads(raw)
-        self.assertTrue(doc_empty["elan_override_error"])
+        with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(ws_dir.resolve())}):
+            st, _, raw = client.request(
+                "GET",
+                "/api/doctor?elan_home=" + urllib.parse.quote(str(custom_tools_parent / ".tools")),
+                headers={"X-LTS-Token": tok},
+            )
+            self.assertEqual(st, 200, raw)
+            doc_elan = json.loads(raw)
+            self.assertTrue(doc_elan["has_local_lake"], doc_elan)
+            self.assertEqual(Path(doc_elan["elan_home"]).resolve(), (custom_tools_parent / ".tools" / "elan").resolve())
+            self.assertEqual(doc_elan["elan_override_error"], "")
+
+            empty_dir = ws_dir.parent / "no_elan_here"
+            empty_dir.mkdir(exist_ok=True)
+            st, _, raw = client.request(
+                "GET",
+                "/api/doctor?elan_home=" + urllib.parse.quote(str(empty_dir)),
+                headers={"X-LTS-Token": tok},
+            )
+            self.assertEqual(st, 200, raw)
+            doc_empty = json.loads(raw)
+            self.assertTrue(doc_empty["elan_override_error"])
+            self.assertNotIn("untrusted", doc_empty["elan_override_error"].lower())
 
         with mock.patch("lts_fleet.service.provision_workspace", side_effect=_fake_provision):
             prov_body = json.dumps(
@@ -3388,7 +3406,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             st_blk, _, raw_blk = client.request("POST", "/api/wizard/provision", headers=hdrs, body=prov_body)
             self.assertEqual(st_blk, 400, raw_blk)
             self.assertIn("untrusted", json.loads(raw_blk)["error"].lower())
-            with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+            with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(ws_dir.resolve())}):
                 st, _, raw = client.request("POST", "/api/wizard/provision", headers=hdrs, body=prov_body)
                 self.assertEqual(st, 202, raw)
                 for _ in range(80):
@@ -3738,7 +3756,11 @@ class GuiAndPackagingTests(unittest.TestCase):
 
         fake_home = Path(self._tmp.name) / "plugin_clean_home"
         fake_home.mkdir(exist_ok=True)
-        clean_sub_env = {k: v for k, v in os.environ.items() if k != "LTS_FLEET_ALLOW_PLUGINS"}
+        clean_sub_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("LTS_FLEET_ALLOW_PLUGINS", "LTS_FLEET_TRUSTED_PLUGIN_ROOTS")
+        }
         clean_sub_env["HOME"] = str(fake_home)
         clean_sub_env["USERPROFILE"] = str(fake_home)
 
@@ -3769,6 +3791,20 @@ class GuiAndPackagingTests(unittest.TestCase):
         self.assertTrue(deny_info["sp_same"], deny_info)
         self.assertTrue(deny_info["path_same"], deny_info)
 
+        # Legacy global LTS_FLEET_ALLOW_PLUGINS=1 without path-scoped LTS_FLEET_TRUSTED_PLUGIN_ROOTS MUST also be refused
+        legacy_deny_proc = subprocess.run(
+            [sys.executable, "-I", "-c", deny_code],
+            env={**clean_sub_env, "LTS_FLEET_ALLOW_PLUGINS": "1"},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        legacy_deny_info = json.loads(legacy_deny_proc.stdout.strip())
+        self.assertTrue(legacy_deny_info["denied"], legacy_deny_info)
+        self.assertTrue(legacy_deny_info["sp_same"], legacy_deny_info)
+        self.assertTrue(legacy_deny_info["path_same"], legacy_deny_info)
+
         probe_code = (
             f"import json, os, sys; sys.path.insert(0, {str(REPO_ROOT)!r}); "
             "from lts_fleet.config import FleetConfig; "
@@ -3779,7 +3815,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         )
         proc = subprocess.run(
             [sys.executable, "-I", "-c", probe_code],
-            env={**clean_sub_env, "LTS_FLEET_ALLOW_PLUGINS": "1"},
+            env={**clean_sub_env, "LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.ws.resolve())},
             capture_output=True,
             text=True,
             timeout=20,
@@ -3819,7 +3855,7 @@ class GuiAndPackagingTests(unittest.TestCase):
         fc_dir = self.cfg.paths.worker_fc("a")
         creq = CompileRequest(worker="a", file_path=proof, fc_dir=fc_dir, oma_dir=oma_dir, timeout_sec=30)
 
-        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+        with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.ws.resolve())}):
             ssh_be = SSHCompileBackend(
                 self.cfg,
                 options={
@@ -4036,7 +4072,11 @@ class GuiAndPackagingTests(unittest.TestCase):
             mock.patch("lts_fleet.http_util.subprocess.run", side_effect=_cap_run),
             mock.patch("lts_fleet.backends.ssh_offload.subprocess.run", side_effect=_cap_run),
             mock.patch.object(self.cfg, "tool_bin", return_value="fake-tool"),
-            mock.patch.dict(os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": "", "LTS_FLEET_ALLOW_PLUGINS": "1"}, clear=False),
+            mock.patch.dict(
+                os.environ,
+                {"GH_TOKEN": "", "GITHUB_TOKEN": "", "LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.ws.resolve())},
+                clear=False,
+            ),
         ):
             setup_init._doctor_probe_run(["fake-tool", "--version"], timeout=5)
             setup_init._run(["fake-tool", "--version"], capture=True)

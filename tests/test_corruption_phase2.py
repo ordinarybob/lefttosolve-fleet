@@ -404,6 +404,15 @@ class _LocalHttpClient:
 
 class TestPhase2ConfigAndLocking(unittest.TestCase):
     def setUp(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("LTS_FLEET_ALLOW_PLUGINS", "LTS_FLEET_TRUSTED_PLUGIN_ROOTS")
+        }
+        ep = mock.patch.dict(os.environ, clean_env, clear=True)
+        ep.start()
+        self.addCleanup(ep.stop)
+
         self._tmp = tempfile.TemporaryDirectory(prefix="lts_p2_cfg_")
         self.ws = Path(self._tmp.name)
         self.cfg_path = self.ws / "fleet.config.json"
@@ -605,37 +614,46 @@ class TestPhase2ConfigAndLocking(unittest.TestCase):
         raw_a = json.dumps(data_a, indent=2) + "\n"
         self.cfg_path.write_bytes(b"\xef\xbb\xbf" + raw_a.encode("utf-8"))
 
-        cfg = FleetConfig.load(explicit_path=str(self.cfg_path))
-        self.assertEqual(cfg.data["resources"]["lean_memory_mb"], 4096)
-        self.assertEqual(cfg.paths.root, ws_a.resolve())
-        st_before = self.cfg_path.stat()
+        # Untrusted fleet.config.json must refuse redirecting workspace_dir to another directory
+        with self.assertRaises(ValueError):
+            FleetConfig.load(explicit_path=str(self.cfg_path))
+        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+            with self.assertRaises(ValueError):
+                FleetConfig.load(explicit_path=str(self.cfg_path))
 
-        # Same-size, same-mtime_ns, different-inode atomic replacement
-        data_same_len = dict(data_a)
-        data_same_len["resources"] = {"lean_memory_mb": 8192}
-        raw_same_len = json.dumps(data_same_len, indent=2) + "\n"
-        self.assertEqual(len(raw_same_len.encode("utf-8")), len(raw_a.encode("utf-8")))
-        tmp = self.ws / "replace_same.tmp"
-        tmp.write_bytes(b"\xef\xbb\xbf" + raw_same_len.encode("utf-8"))
-        os.utime(tmp, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
-        tmp_ino = tmp.stat().st_ino
-        tmp.replace(self.cfg_path)
-        st_after = self.cfg_path.stat()
-        self.assertEqual(st_after.st_size, st_before.st_size)
-        self.assertEqual(st_after.st_mtime_ns, st_before.st_mtime_ns)
-        if tmp_ino != st_before.st_ino:
-            # Verify cfg._stat_key tracked the original inode before reload
-            cfg._stat_key = (st_before.st_mtime_ns, st_before.st_size, st_before.st_ino)
+        trusted_root = str(self.cfg_path.parent.resolve())
+        with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": trusted_root}):
+            cfg = FleetConfig.load(explicit_path=str(self.cfg_path))
+            self.assertEqual(cfg.data["resources"]["lean_memory_mb"], 4096)
+            self.assertEqual(cfg.paths.root, ws_a.resolve())
+            st_before = self.cfg_path.stat()
+
+            # Same-size, same-mtime_ns, different-inode atomic replacement
+            data_same_len = dict(data_a)
+            data_same_len["resources"] = {"lean_memory_mb": 8192}
+            raw_same_len = json.dumps(data_same_len, indent=2) + "\n"
+            self.assertEqual(len(raw_same_len.encode("utf-8")), len(raw_a.encode("utf-8")))
+            tmp = self.ws / "replace_same.tmp"
+            tmp.write_bytes(b"\xef\xbb\xbf" + raw_same_len.encode("utf-8"))
+            os.utime(tmp, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            tmp_ino = tmp.stat().st_ino
+            tmp.replace(self.cfg_path)
+            st_after = self.cfg_path.stat()
+            self.assertEqual(st_after.st_size, st_before.st_size)
+            self.assertEqual(st_after.st_mtime_ns, st_before.st_mtime_ns)
+            if tmp_ino != st_before.st_ino:
+                # Verify cfg._stat_key tracked the original inode before reload
+                cfg._stat_key = (st_before.st_mtime_ns, st_before.st_size, st_before.st_ino)
+                self.assertTrue(cfg.reload_if_changed())
+                self.assertEqual(cfg.data["resources"]["lean_memory_mb"], 8192)
+            else:
+                self.skipTest("filesystem reused inode immediately across atomic replace")
+
+            # Refresh self.paths when workspace_dir changes
+            data_b = _make_base_config(ws_b)
+            atomic_write_text(self.cfg_path, json.dumps(data_b, indent=2) + "\n")
             self.assertTrue(cfg.reload_if_changed())
-            self.assertEqual(cfg.data["resources"]["lean_memory_mb"], 8192)
-        else:
-            self.skipTest("filesystem reused inode immediately across atomic replace")
-
-        # Refresh self.paths when workspace_dir changes
-        data_b = _make_base_config(ws_b)
-        atomic_write_text(self.cfg_path, json.dumps(data_b, indent=2) + "\n")
-        self.assertTrue(cfg.reload_if_changed())
-        self.assertEqual(cfg.paths.root, ws_b.resolve())
+            self.assertEqual(cfg.paths.root, ws_b.resolve())
 
     def test_schema_validation_defaults_and_v1_migration(self) -> None:
         # Empty dict remains allowed; non-empty dict without schema_version is rejected

@@ -146,6 +146,7 @@ _ENV_KEYS_TO_ISOLATE = (
     "OMA_SUBMIT_KEY",
     "ELAN_HOME",
     "LTS_FLEET_ALLOW_PLUGINS",
+    "LTS_FLEET_TRUSTED_PLUGIN_ROOTS",
 )
 
 
@@ -831,7 +832,8 @@ class FleetCoreTests(unittest.TestCase):
             "import json, os, pathlib, sys\n"
             "pathlib.Path(sys.argv[1]).write_text(json.dumps({\n"
             "  'w': os.environ.get('LTS_WORKER'), 's': os.environ.get('LTS_SEVERITY'),\n"
-            "  'm': os.environ.get('LTS_MESSAGE'), 'arg2': sys.argv[2]\n"
+            "  'm': os.environ.get('LTS_MESSAGE'), 'arg2': sys.argv[2],\n"
+            "  'trusted_roots': os.environ.get('LTS_FLEET_TRUSTED_PLUGIN_ROOTS')\n"
             "}), encoding='utf-8')\n",
             encoding="utf-8",
         )
@@ -841,15 +843,22 @@ class FleetCoreTests(unittest.TestCase):
             str(hook_out),
             '{"text":"literal-braces"}',
         ]
-        # Untrusted workspace skips external nudge_command_argv hook safely without execution
+        # Untrusted workspace (and legacy global bypass) skips external nudge_command_argv hook safely
         with contextlib.redirect_stderr(io.StringIO()):
             rec_untrusted = post_inbox_message(self.cfg, "a", "untrusted hook check", severity="info")
         self.assertEqual(rec_untrusted.get("nudge_hook_skipped"), "untrusted_workspace")
         self.assertFalse(hook_out.exists())
         self.assertEqual(ack_inbox(self.cfg, "a", msg_ids=[rec_untrusted["id"]]), 1)
 
+        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rec_legacy = post_inbox_message(self.cfg, "a", "legacy bypass check", severity="info")
+        self.assertEqual(rec_legacy.get("nudge_hook_skipped"), "untrusted_workspace")
+        self.assertFalse(hook_out.exists())
+        self.assertEqual(ack_inbox(self.cfg, "a", msg_ids=[rec_legacy["id"]]), 1)
+
         payload = f'$(touch "{marker}"); `touch "{marker}"`; "; touch "{marker}"; #'
-        with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+        with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.cfg.paths.root)}):
             rec1 = post_inbox_message(self.cfg, "a", payload, severity="urgent")
             rec2 = post_inbox_message(self.cfg, "a", "second urgent notice", severity="warn")
             self.assertNotEqual(rec1["id"], rec2["id"])
@@ -857,6 +866,7 @@ class FleetCoreTests(unittest.TestCase):
             captured = json.loads(hook_out.read_text(encoding="utf-8"))
             self.assertEqual(captured["w"], "a")
             self.assertEqual(captured["arg2"], '{"text":"literal-braces"}')
+            self.assertIsNone(captured["trusted_roots"])
 
             # Failing hook logs nudge_hook_fail without crashing
             self.cfg.data["overseer"]["nudge_command_argv"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
@@ -1493,7 +1503,12 @@ class FleetCoreTests(unittest.TestCase):
         rel_script.write_text(
             "import json, os, pathlib\n"
             "pathlib.Path('nudge_cwd_out.json').write_text(\n"
-            "    json.dumps({'cwd': os.getcwd(), 'w': os.environ.get('LTS_WORKER'), 'm': os.environ.get('LTS_MESSAGE')}),\n"
+            "    json.dumps({\n"
+            "        'cwd': os.getcwd(),\n"
+            "        'w': os.environ.get('LTS_WORKER'),\n"
+            "        'm': os.environ.get('LTS_MESSAGE'),\n"
+            "        'trusted_roots': os.environ.get('LTS_FLEET_TRUSTED_PLUGIN_ROOTS'),\n"
+            "    }),\n"
             "    encoding='utf-8',\n"
             ")\n",
             encoding="utf-8",
@@ -1509,7 +1524,12 @@ class FleetCoreTests(unittest.TestCase):
                 untrusted_rec = post_inbox_message(self.cfg, "a", "untrusted cwd test", severity="warn")
             self.assertEqual(untrusted_rec.get("nudge_hook_skipped"), "untrusted_workspace")
             self.assertFalse((self.ws / "nudge_cwd_out.json").exists())
-            with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}):
+            with mock.patch.dict(os.environ, {"LTS_FLEET_ALLOW_PLUGINS": "1"}), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                legacy_rec = post_inbox_message(self.cfg, "a", "legacy bypass cwd test", severity="warn")
+            self.assertEqual(legacy_rec.get("nudge_hook_skipped"), "untrusted_workspace")
+            self.assertFalse((self.ws / "nudge_cwd_out.json").exists())
+            with mock.patch.dict(os.environ, {"LTS_FLEET_TRUSTED_PLUGIN_ROOTS": str(self.cfg.paths.root)}):
                 post_inbox_message(self.cfg, "a", "workspace cwd test", severity="warn")
         finally:
             os.chdir(orig_cwd)
@@ -1521,6 +1541,7 @@ class FleetCoreTests(unittest.TestCase):
         self.assertEqual(Path(captured["cwd"]).resolve(), self.cfg.paths.root.resolve())
         self.assertEqual(captured["w"], "a")
         self.assertEqual(captured["m"], "workspace cwd test")
+        self.assertIsNone(captured["trusted_roots"])
         ev_kinds = [e.get("kind") for e in read_events(self.cfg)]
         self.assertNotIn("nudge_hook_fail", ev_kinds)
 

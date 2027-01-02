@@ -167,6 +167,12 @@ _DEAD_TREE_REASON_RE = re.compile(
     re.I,
 )
 ATTEMPT_COOLDOWN_TIERS_SEC: tuple[float, ...] = (7200.0, 21600.0, 86400.0)
+_ADVISORY_CRITIC_BREAKS_AT: frozenset[str] = frozenset(
+    {
+        "critic_dead_end_or_suspect_h",
+        "critic_stale_setup_noise",
+    }
+)
 _STRUCTURED_BREAKS_AT_RE = re.compile(
     r"(?:^|[;|\n.,])\s*breaks[_\s-]*at\s*:\s*(.*?)(?=(?:[;|\n.,]\s*(?:breaks[_\s-]*at|salvage)\s*:)|[;|\n]|$)",
     re.I | re.S,
@@ -1302,6 +1308,48 @@ def _append_attempt_notes_locked(
     return count
 
 
+def _attempt_note_has_positive_cooldown(rec: dict[str, Any]) -> bool:
+    """Return True if an attempt_notes.jsonl record imposed a strictly positive cooldown window."""
+    cd_val = _safe_finite_float(rec.get("cooldown_until_epoch"))
+    if cd_val is None or cd_val <= 0.0:
+        return False
+    ts_val = _safe_finite_float(rec.get("ts_epoch"))
+    if ts_val is not None and ts_val > 0.0:
+        return cd_val > ts_val
+    return True
+
+
+def _attempt_note_counts_as_attempt(
+    rec: dict[str, Any],
+    *,
+    require_positive_cooldown: bool = True,
+) -> bool:
+    """Return True if an attempt_notes.jsonl record counts as a solver attempt.
+
+    Zero-cooldown advisory notes (e.g. `count_attempt=False` or Blind Critic annotations) remain
+    visible in `notes` without inflating attempt counts or escalating progressive cooldown tiers.
+    """
+    if rec.get("count_attempt") is False:
+        return False
+    ba = str(rec.get("breaks_at") or "").strip().lower()
+    if ba in _ADVISORY_CRITIC_BREAKS_AT:
+        return False
+    ts_val = _safe_finite_float(rec.get("ts_epoch"))
+    cd_val = _safe_finite_float(rec.get("cooldown_until_epoch"))
+    cd_sec = _safe_finite_float(rec.get("cooldown_sec"))
+    has_pos_cd = _attempt_note_has_positive_cooldown(rec)
+    note_txt = str(rec.get("note") or "").strip()
+    if note_txt.lower().startswith("[blind critic]") and not has_pos_cd:
+        return False
+    if cd_sec is not None and cd_sec <= 0.0 and not has_pos_cd:
+        return False
+    if ts_val is not None and ts_val > 0.0 and cd_val is not None and cd_val > 0.0 and cd_val <= ts_val:
+        return False
+    if require_positive_cooldown and ts_val is not None and cd_val is not None and cd_val <= ts_val:
+        return False
+    return True
+
+
 def add_attempt_note(
     cfg: FleetConfig,
     problem_id: str,
@@ -1312,6 +1360,7 @@ def add_attempt_note(
     now: float | None = None,
     breaks_at: str = "",
     salvage: str = "",
+    count_attempt: bool = True,
 ) -> dict[str, Any]:
     """Record a non-defect attempt/barrier note with a progressive cooldown (never a permanent ban)."""
     pid = clean_problem_id(problem_id)
@@ -1329,7 +1378,21 @@ def add_attempt_note(
     lock_path = notes_path.with_name(notes_path.name + ".lock")
     if is_link_or_junction(lock_path):
         return {"ok": False, "attempt": 0, "cooldown_sec": 0.0, "cooldown_until_epoch": 0.0}
-    cur_now = time.time() if now is None else float(now)
+    cur_now = time.time() if now is None else _safe_finite_float(now)
+    if cur_now is None:
+        return {"ok": False, "attempt": 0, "cooldown_sec": 0.0, "cooldown_until_epoch": 0.0}
+    explicit_cd: float | None = None
+    if cooldown_sec is not None:
+        parsed_cd = _safe_finite_float(cooldown_sec)
+        if parsed_cd is None:
+            return {"ok": False, "attempt": 0, "cooldown_sec": 0.0, "cooldown_until_epoch": 0.0}
+        explicit_cd = max(0.0, parsed_cd)
+    is_critic_advisory = (
+        clean_breaks_at.lower() in _ADVISORY_CRITIC_BREAKS_AT
+        and explicit_cd is not None
+        and explicit_cd == 0.0
+    )
+    effective_count_attempt = bool(count_attempt) and not is_critic_advisory
     norm_worker = normalize_worker_id(worker) or "unknown"
     try:
         cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
@@ -1347,24 +1410,40 @@ def add_attempt_note(
                     except (ValueError, TypeError):
                         continue
                     if isinstance(obj, dict) and clean_problem_id(str(obj.get("problem") or "")).lower() == pid_key:
+                        if not _attempt_note_counts_as_attempt(obj, require_positive_cooldown=True):
+                            continue
                         prior_count += 1
                         raw_att = obj.get("attempt")
                         if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att > max_recorded_attempt:
                             max_recorded_attempt = raw_att
-            attempt = max(prior_count, max_recorded_attempt) + 1
-            if cooldown_sec is None:
-                tier_idx = min(len(ATTEMPT_COOLDOWN_TIERS_SEC) - 1, max(0, attempt - 1))
-                eff_cd = float(ATTEMPT_COOLDOWN_TIERS_SEC[tier_idx])
+            if effective_count_attempt:
+                attempt = max(prior_count, max_recorded_attempt) + 1
+                if explicit_cd is None:
+                    tier_idx = min(len(ATTEMPT_COOLDOWN_TIERS_SEC) - 1, max(0, attempt - 1))
+                    eff_cd = float(ATTEMPT_COOLDOWN_TIERS_SEC[tier_idx])
+                else:
+                    eff_cd = explicit_cd
             else:
-                eff_cd = max(0.0, float(cooldown_sec))
-            cd_until = round(cur_now + eff_cd, 2) if eff_cd > 0.0 else 0.0
+                attempt = 0
+                eff_cd = 0.0 if explicit_cd is None else explicit_cd
+            ts_ep = round(cur_now, 2)
+            if ts_ep > cur_now:
+                ts_ep = round(ts_ep - 0.01, 2)
+            if eff_cd > 0.0:
+                cd_until = round(cur_now + eff_cd, 2)
+                if cd_until <= ts_ep:
+                    cd_until = round(ts_ep + max(eff_cd, 0.01), 2)
+            else:
+                cd_until = ts_ep
             rec: dict[str, Any] = {
                 "problem": pid,
                 "solver": norm_worker,
                 "note": cleaned_note,
                 "ts": utc_now_iso(),
-                "ts_epoch": round(cur_now, 2),
+                "ts_epoch": ts_ep,
                 "attempt": attempt,
+                "count_attempt": effective_count_attempt,
+                "cooldown_sec": round(eff_cd, 2),
                 "cooldown_until_epoch": cd_until,
             }
             if clean_breaks_at:
@@ -1403,7 +1482,8 @@ def _select_retained_notes(
     active_ids = {
         id(r)
         for r in ordered
-        if (_safe_finite_float(r.get("cooldown_until_epoch")) or 0.0) > now
+        if _attempt_note_has_positive_cooldown(r)
+        and (_safe_finite_float(r.get("cooldown_until_epoch")) or 0.0) > now
     }
     keep_ids: set[int] = set(active_ids)
     # Prioritize up to max_per_problem newest structured notes even when active plain cooldowns exist.
@@ -1482,14 +1562,16 @@ def load_attempt_notes_index(
                 }
                 out[pid_key] = ent
                 raw_by_key[pid_key] = []
-            ent["attempts"] += 1
-            raw_att = obj.get("attempt")
-            if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att > ent["max_attempt"]:
-                ent["max_attempt"] = raw_att
+            if _attempt_note_counts_as_attempt(obj, require_positive_cooldown=False):
+                ent["attempts"] += 1
+                raw_att = obj.get("attempt")
+                if isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att > ent["max_attempt"]:
+                    ent["max_attempt"] = raw_att
             cd_val = _safe_finite_float(obj.get("cooldown_until_epoch")) or 0.0
-            if cd_val > ent["cooldown_until_epoch"]:
+            has_pos_cd = _attempt_note_has_positive_cooldown(obj)
+            if has_pos_cd and cd_val > ent["cooldown_until_epoch"]:
                 ent["cooldown_until_epoch"] = cd_val
-            if cd_val > cur_now:
+            if has_pos_cd and cd_val > cur_now:
                 note_ep = _safe_finite_float(obj.get("ts_epoch")) or _parse_iso_epoch(str(obj.get("ts") or "")) or 0.0
                 if note_ep > ent["latest_active_note_epoch"]:
                     ent["latest_active_note_epoch"] = note_ep
@@ -1611,7 +1693,10 @@ def compact_attempt_notes(
                     orig_i, orig_ln = obj_to_pair[id(r_obj)]
                     ts_val = _safe_finite_float(r_obj.get("ts_epoch")) or _parse_iso_epoch(str(r_obj.get("ts") or "")) or 0.0
                     is_protected = (
-                        (_safe_finite_float(r_obj.get("cooldown_until_epoch")) or 0.0) > now_ep
+                        (
+                            _attempt_note_has_positive_cooldown(r_obj)
+                            and (_safe_finite_float(r_obj.get("cooldown_until_epoch")) or 0.0) > now_ep
+                        )
                         or _is_structured_note(r_obj)
                     )
                     combined.append((ts_val, orig_i, orig_ln, is_protected))

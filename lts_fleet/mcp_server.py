@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import ctypes
+import errno
 import gc
 import importlib
 import inspect
@@ -6165,6 +6166,30 @@ class _FleetMcpHttpHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, resp)
 
 
+_RESUME_BIND_ATTEMPTS = 5
+_RESUME_BIND_RETRY_DELAY_SEC = 0.2
+_WSAEADDRINUSE = 10048
+_WSAEACCES = 10013
+
+
+def _mcp_endpoint_preserve_path(ep_path: Path) -> Path:
+    """Return the short-lived preserve sentinel path paired with `ep_path`."""
+    return ep_path.with_name(f"{ep_path.name}.preserve")
+
+
+def _is_addr_in_use_error(exc: OSError) -> bool:
+    """Return True if `exc` indicates a transient port-in-use bind collision."""
+    err_no = getattr(exc, "errno", None)
+    win_err = getattr(exc, "winerror", None)
+    if err_no in (errno.EADDRINUSE, _WSAEADDRINUSE):
+        return True
+    if win_err == _WSAEADDRINUSE:
+        return True
+    if sys.platform == "win32" and win_err == _WSAEACCES:
+        return True
+    return False
+
+
 def _read_resume_endpoint_meta(path_str: str) -> tuple[int, str, str] | None:
     if not path_str:
         return None
@@ -6214,16 +6239,22 @@ def run_mcp_http(
         resume_meta = _read_resume_endpoint_meta(resume_endpoint_file)
         if resume_meta is not None:
             r_port, r_solver_tok, r_overseer_tok = resume_meta
-            try:
-                server = FleetMcpHttpServer(
-                    (host, r_port),
-                    cfg,
-                    shared_roles=True,
-                    solver_token=r_solver_tok,
-                    overseer_token=r_overseer_tok,
-                )
-            except OSError:
-                server = None
+            for attempt in range(_RESUME_BIND_ATTEMPTS):
+                try:
+                    server = FleetMcpHttpServer(
+                        (host, r_port),
+                        cfg,
+                        shared_roles=True,
+                        solver_token=r_solver_tok,
+                        overseer_token=r_overseer_tok,
+                    )
+                    break
+                except OSError as exc:
+                    server = None
+                    if _is_addr_in_use_error(exc) and attempt + 1 < _RESUME_BIND_ATTEMPTS:
+                        time.sleep(_RESUME_BIND_RETRY_DELAY_SEC)
+                        continue
+                    break
     if server is None:
         if shared_roles:
             server = FleetMcpHttpServer((host, port), cfg, shared_roles=True)
@@ -6346,16 +6377,23 @@ def run_mcp_http(
             stop_thread.join(timeout=1.0)
         server.server_close()
         if ep_path is not None and not is_link_or_junction(ep_path.parent) and not is_link_or_junction(ep_path):
-            try:
-                cur_ep = json.loads(ep_path.read_text(encoding="utf-8", errors="replace"))
-                if (
-                    isinstance(cur_ep, dict)
-                    and cur_ep.get("pid") == my_pid
-                    and (not my_start or cur_ep.get("proc_start") == my_start)
-                ):
-                    ep_path.unlink(missing_ok=True)
-            except (OSError, ValueError, TypeError):
-                pass
+            preserve_path = _mcp_endpoint_preserve_path(ep_path)
+            preserve_requested = (
+                bool(str(resume_endpoint_file or "").strip())
+                and not is_link_or_junction(preserve_path)
+                and preserve_path.is_file()
+            )
+            if not preserve_requested:
+                try:
+                    cur_ep = json.loads(ep_path.read_text(encoding="utf-8", errors="replace"))
+                    if (
+                        isinstance(cur_ep, dict)
+                        and cur_ep.get("pid") == my_pid
+                        and (not my_start or cur_ep.get("proc_start") == my_start)
+                    ):
+                        ep_path.unlink(missing_ok=True)
+                except (OSError, ValueError, TypeError):
+                    pass
         if installed_sigterm and hasattr(signal, "SIGTERM"):
             try:
                 signal.signal(signal.SIGTERM, prev_sigterm)

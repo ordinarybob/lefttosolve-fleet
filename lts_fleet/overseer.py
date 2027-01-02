@@ -162,6 +162,15 @@ _AUDIT_EVENTS_LOOKBACK_SEC = 48.0 * 3600.0
 _AUDIT_EVENTS_MAX_LINES = 100000
 _EVENTS_ARCHIVE_SCAN_COUNT = 3
 
+STALE_PROCESSING_BASE_SEC: float = 2400.0
+STALE_PROCESSING_SLOT_GRACE_SEC: float = 3600.0
+_CLI_POOL_HARNESSES: frozenset[str] = frozenset(h for h in VALID_HARNESSES if h != "generic-mcp")
+
+
+def stale_processing_threshold_sec(*, submitter_slot_live: bool = False) -> float:
+    """Return stale-processing threshold in seconds (3600s when a submitter compile slot is live, else 2400s)."""
+    return STALE_PROCESSING_SLOT_GRACE_SEC if submitter_slot_live else STALE_PROCESSING_BASE_SEC
+
 _ORIG_CHECK_LIVE_RACE_STATUS = check_live_race_status
 _ORIG_CHECK_LOCAL_UPSTREAM_MERGED = check_local_upstream_merged
 _ORIG_RUN_UPSTREAM_LINT = run_upstream_lint
@@ -1720,6 +1729,84 @@ def _build_halt_and_cooldown_intervals(
     return merged_fleet, merged_workers
 
 
+def _intersect_intervals(
+    a: list[tuple[float, float]],
+    b: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Return the sorted, merged intersection of two sorted merged interval lists."""
+    if not a or not b:
+        return []
+    out: list[tuple[float, float]] = []
+    i = 0
+    j = 0
+    la, lb = len(a), len(b)
+    while i < la and j < lb:
+        s = a[i][0] if a[i][0] > b[j][0] else b[j][0]
+        e = a[i][1] if a[i][1] < b[j][1] else b[j][1]
+        if e > s:
+            out.append((s, e))
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def active_seconds_since(
+    cfg: FleetConfig,
+    start_epoch: float,
+    *,
+    now: float | None = None,
+) -> float:
+    """Return non-halted, non-all-pool-cooldown active seconds in `[start_epoch, now]`."""
+    eff_now = _safe_float(now, 0.0) if now is not None else time.time()
+    start_ep = _safe_float(start_epoch, 0.0)
+    if eff_now <= 0.0 or start_ep <= 0.0 or eff_now <= start_ep:
+        return 0.0
+
+    lookback_since = min(
+        max(0.0, start_ep - 3600.0),
+        max(0.0, eff_now - _AUDIT_EVENTS_LOOKBACK_SEC),
+    )
+    events = _read_events_cached(cfg, since_epoch=lookback_since, max_lines=_AUDIT_EVENTS_MAX_LINES)
+    state = _load_overseer_state(cfg)
+    fleet_halts, worker_halts = _build_halt_and_cooldown_intervals(cfg, events, state, eff_now)
+
+    cli_workers: list[str] = []
+    all_workers: list[str] = []
+    for pool in cfg.pools:
+        h = str(pool.get("harness") or "").strip().lower()
+        p_workers: list[str] = []
+        for wn in pool.get("worker_names", []) or []:
+            try:
+                wn_norm = normalize_worker_id(str(wn), allow_empty=True)
+            except ValueError:
+                wn_norm = ""
+            if wn_norm:
+                p_workers.append(wn_norm)
+        all_workers.extend(p_workers)
+        if h in _CLI_POOL_HARNESSES:
+            cli_workers.extend(p_workers)
+
+    target_workers = cli_workers if cli_workers else all_workers
+    inactive_ivs = fleet_halts
+    if target_workers:
+        common_cd: list[tuple[float, float]] | None = None
+        for w in target_workers:
+            w_ivs = worker_halts.get(w, fleet_halts)
+            if common_cd is None:
+                common_cd = list(w_ivs)
+            else:
+                common_cd = _intersect_intervals(common_cd, w_ivs)
+            if not common_cd:
+                break
+        if common_cd:
+            inactive_ivs = _merge_intervals(fleet_halts + common_cd)
+
+    inactive_sec = _overlap_seconds(inactive_ivs, start_ep, eff_now)
+    return max(0.0, (eff_now - start_ep) - inactive_sec)
+
+
 def _rate_for_window(count: int, active_sec: float, window_sec: float) -> float:
     if count <= 0:
         return 0.0
@@ -2110,6 +2197,8 @@ def _default_overseer_state() -> dict[str, Any]:
         "last_step_back_epoch": 0.0,
         "last_step_back_bundles": 0,
         "last_step_back_rescues": 0,
+        "bundles_completed_total": 0,
+        "rescues_created_total": 0,
         "halted_intervals": [],
         "workers": {},
     }
@@ -2142,6 +2231,8 @@ def _load_overseer_state(cfg: FleetConfig) -> dict[str, Any]:
     out["last_step_back_epoch"] = max(0.0, _safe_float(raw.get("last_step_back_epoch"), 0.0))
     out["last_step_back_bundles"] = max(0, _safe_int(raw.get("last_step_back_bundles"), 0))
     out["last_step_back_rescues"] = max(0, _safe_int(raw.get("last_step_back_rescues"), 0))
+    out["bundles_completed_total"] = max(0, _safe_int(raw.get("bundles_completed_total"), 0))
+    out["rescues_created_total"] = max(0, _safe_int(raw.get("rescues_created_total"), 0))
     raw_ivs = raw.get("halted_intervals")
     if isinstance(raw_ivs, list):
         out["halted_intervals"] = [iv for iv in raw_ivs if isinstance(iv, dict)]
@@ -2165,6 +2256,85 @@ def _save_overseer_state(cfg: FleetConfig, state: dict[str, Any]) -> None:
         pass
 
 
+def get_critic_counters(
+    cfg: FleetConfig,
+    *,
+    live_bundles: int | None = None,
+    live_rescues: int | None = None,
+) -> dict[str, int]:
+    """Read persistent monotonic Critic counters floored against acked watermarks and live counts."""
+    st = _load_overseer_state(cfg)
+    stored_bundles = max(0, _safe_int(st.get("bundles_completed_total"), 0))
+    stored_rescues = max(0, _safe_int(st.get("rescues_created_total"), 0))
+    last_sb_b = max(0, _safe_int(st.get("last_step_back_bundles"), 0))
+    last_sb_r = max(0, _safe_int(st.get("last_step_back_rescues"), 0))
+    live_b = max(0, _safe_int(live_bundles, 0)) if live_bundles is not None else 0
+    live_r = max(0, _safe_int(live_rescues, 0)) if live_rescues is not None else 0
+    return {
+        "bundles_completed_total": max(stored_bundles, last_sb_b, live_b),
+        "rescues_created_total": max(stored_rescues, last_sb_r, live_r),
+    }
+
+
+def increment_critic_counters(
+    cfg: FleetConfig,
+    *,
+    bundles_delta: int = 0,
+    rescues_delta: int = 0,
+    min_bundles_total: int | None = None,
+    min_rescues_total: int | None = None,
+) -> dict[str, Any]:
+    """Atomically advance monotonic Critic counters in `overseer_state.json` under its file lock (fail-soft)."""
+    b_delta = max(0, _safe_int(bundles_delta, 0))
+    r_delta = max(0, _safe_int(rescues_delta, 0))
+    min_b = max(0, _safe_int(min_bundles_total, 0)) if min_bundles_total is not None else 0
+    min_r = max(0, _safe_int(min_rescues_total, 0)) if min_rescues_total is not None else 0
+
+    def _fail_soft(err: str) -> dict[str, Any]:
+        cur = get_critic_counters(cfg, live_bundles=min_b, live_rescues=min_r)
+        return {
+            "ok": False,
+            "error": err,
+            "bundles_completed_total": cur["bundles_completed_total"],
+            "rescues_created_total": cur["rescues_created_total"],
+        }
+
+    sf = cfg.paths.overseer_state_file
+    lock_path = _state_lock_path(cfg)
+    if cfg.paths.claims_dir.exists() and _is_link_or_junction(cfg.paths.claims_dir):
+        return _fail_soft("symlink_claims_dir")
+    if _is_link_or_junction(lock_path) or (sf.exists() and _is_link_or_junction(sf)):
+        return _fail_soft("symlink_state_file")
+
+    try:
+        cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        if _is_link_or_junction(cfg.paths.claims_dir) or _is_link_or_junction(lock_path):
+            return _fail_soft("symlink_claims_dir")
+        with file_lock(lock_path, timeout_sec=5.0) as have_lock:
+            if not have_lock:
+                return _fail_soft("lock_timeout")
+            st = _load_overseer_state(cfg)
+            prev_b = max(0, _safe_int(st.get("bundles_completed_total"), 0))
+            prev_r = max(0, _safe_int(st.get("rescues_created_total"), 0))
+            last_sb_b = max(0, _safe_int(st.get("last_step_back_bundles"), 0))
+            last_sb_r = max(0, _safe_int(st.get("last_step_back_rescues"), 0))
+            new_b = max(prev_b, last_sb_b, min_b) + b_delta
+            new_r = max(prev_r, last_sb_r, min_r) + r_delta
+            if new_b != prev_b or new_r != prev_r or not sf.is_file():
+                st["bundles_completed_total"] = new_b
+                st["rescues_created_total"] = new_r
+                if sf.exists() and _is_link_or_junction(sf):
+                    return _fail_soft("symlink_state_file")
+                atomic_write_text(sf, json.dumps(st, indent=2, allow_nan=False) + "\n")
+            return {
+                "ok": True,
+                "bundles_completed_total": new_b,
+                "rescues_created_total": new_r,
+            }
+    except OSError:
+        return _fail_soft("io_error")
+
+
 def ack_step_back(
     cfg: FleetConfig,
     *,
@@ -2184,10 +2354,11 @@ def ack_step_back(
         from . import step_back_critic
 
         tb, tr = step_back_critic._count_totals(cfg)
+        counters = get_critic_counters(cfg, live_bundles=tb, live_rescues=tr)
         if bundles_total is None:
-            bundles_total = tb
+            bundles_total = counters["bundles_completed_total"]
         if rescues_created_total is None:
-            rescues_created_total = tr
+            rescues_created_total = counters["rescues_created_total"]
 
     if cfg.paths.claims_dir.exists() and _is_link_or_junction(cfg.paths.claims_dir):
         raise ValueError("Refusing to write overseer state through symlink/junction claims dir.")
@@ -2208,11 +2379,17 @@ def ack_step_back(
                 "next_due_at_solves": cur_sb + every_n,
             }
         state = _load_overseer_state(cfg)
+        new_bundles_total = max(int(state.get("last_step_back_bundles", 0)), int(bundles_total))
+        new_rescues_total = max(int(state.get("last_step_back_rescues", 0)), int(rescues_created_total))
+        prev_b = max(0, _safe_int(state.get("bundles_completed_total"), 0))
+        prev_r = max(0, _safe_int(state.get("rescues_created_total"), 0))
         state["last_step_back_solves"] = max(int(state.get("last_step_back_solves", 0)), total_verified)
         state["last_step_back_utc"] = acked_utc
         state["last_step_back_epoch"] = max(float(state.get("last_step_back_epoch", 0.0)), acked_epoch)
-        state["last_step_back_bundles"] = max(int(state.get("last_step_back_bundles", 0)), int(bundles_total))
-        state["last_step_back_rescues"] = max(int(state.get("last_step_back_rescues", 0)), int(rescues_created_total))
+        state["last_step_back_bundles"] = new_bundles_total
+        state["last_step_back_rescues"] = new_rescues_total
+        state["bundles_completed_total"] = max(prev_b, new_bundles_total)
+        state["rescues_created_total"] = max(prev_r, new_rescues_total)
         state["last_verified_total"] = max(int(state.get("last_verified_total", 0)), total_verified)
         _save_overseer_state(cfg, state)
         saved_sb = int(state["last_step_back_solves"])
@@ -4402,12 +4579,22 @@ def run_audit(
     alive_submitters = {k for k, v in sub["heartbeats"].items() if v.get("alive")}
     if pending_n > 0 and not alive_submitters:
         fleet_flags.append("SUBMITTER_OFFLINE_WITH_PENDING")
+    local_submitter_slot_live = any(
+        str(s.get("worker") or "").strip().lower().startswith("submitter")
+        or str(s.get("label") or "").strip().lower().startswith("verify:")
+        for s in (gate_snap.get("active_slots") or [])
+        if isinstance(s, dict)
+    )
     submitter_slot_live = (
         any(str(s.get("worker") or "").startswith("submitter") for s in remote_slots)
+        or local_submitter_slot_live
         if backend_name != "local"
         else (slots_active > 0)
     )
-    stale_proc_thresh = 3600.0 if (alive_submitters and submitter_slot_live) else 2400.0
+    sub["submitter_slot_live"] = bool(submitter_slot_live)
+    stale_proc_thresh = stale_processing_threshold_sec(
+        submitter_slot_live=bool(alive_submitters and submitter_slot_live)
+    )
     if sub["handoff"]["processing"] > 0 and (not alive_submitters or sub["oldest_processing_sec"] > stale_proc_thresh):
         fleet_flags.append(f"STALE_PROCESSING ({sub['handoff']['processing']})")
     for sname in cfg.submitter_names:
@@ -4497,25 +4684,30 @@ def run_audit(
                         f"WIN_HARVEST_DUE (harvest & systematize top-worker workflow from worker-{best_w})"
                     )
 
-    # SYSTEMIC_STEP_BACK_DUE (bundle/rescue/active-time cadence, with legacy solve fallback when bundles=0)
+    # SYSTEMIC_STEP_BACK_DUE (bundle/rescue/active-time cadence, with legacy solve fallback)
     last_sb_solves = int(state.get("last_step_back_solves") or 0)
+    last_sb_ep = float(state.get("last_step_back_epoch") or 0.0)
     critic_verdict: dict[str, Any] | None = None
     sb_trig: dict[str, Any] = {}
     try:
         from . import step_back_critic
 
         critic_verdict = step_back_critic.load_latest_critic_verdict(cfg)
-        tb_cnt, tr_cnt = step_back_critic._count_totals(cfg)
+        raw_tb_cnt, raw_tr_cnt = step_back_critic._count_totals(cfg)
+        critic_cnts = get_critic_counters(cfg, live_bundles=raw_tb_cnt, live_rescues=raw_tr_cnt)
+        tb_cnt = critic_cnts["bundles_completed_total"]
+        tr_cnt = critic_cnts["rescues_created_total"]
         sb_trig = step_back_critic.evaluate_critic_trigger(
             cfg,
             state=state,
             now=now,
             total_bundles=tb_cnt,
             total_rescues_created=tr_cnt,
+            active_since_last_sec=active_seconds_since(cfg, last_sb_ep, now=now),
         )
         if sb_trig["due"]:
             fleet_flags.append(f"SYSTEMIC_STEP_BACK_DUE ({sb_trig['reason']})")
-        elif tb_cnt == 0 and step_back_every > 0 and (total_verified - last_sb_solves) >= step_back_every:
+        elif step_back_every > 0 and (total_verified - last_sb_solves) >= step_back_every:
             fleet_flags.append(
                 f"SYSTEMIC_STEP_BACK_DUE ({total_verified - last_sb_solves} verified solves since last step-back; threshold={step_back_every})"
             )
@@ -4619,6 +4811,16 @@ def run_audit(
                                 fleet_flags = [
                                     f for f in fleet_flags if not f.startswith("SYSTEMIC_STEP_BACK_DUE")
                                 ]
+                        state["bundles_completed_total"] = max(
+                            int(disk_state.get("bundles_completed_total") or 0),
+                            int(state.get("bundles_completed_total") or 0),
+                            int(state.get("last_step_back_bundles") or 0),
+                        )
+                        state["rescues_created_total"] = max(
+                            int(disk_state.get("rescues_created_total") or 0),
+                            int(state.get("rescues_created_total") or 0),
+                            int(state.get("last_step_back_rescues") or 0),
+                        )
                         state["last_verified_total"] = max(
                             int(disk_state.get("last_verified_total") or 0),
                             int(state.get("last_verified_total") or 0),
@@ -4960,6 +5162,8 @@ def run_audit(
             "last_step_back_epoch": float(state.get("last_step_back_epoch") or 0.0),
             "last_step_back_bundles": int(state.get("last_step_back_bundles") or 0),
             "last_step_back_rescues": int(state.get("last_step_back_rescues") or 0),
+            "bundles_completed_total": int(state.get("bundles_completed_total") or 0),
+            "rescues_created_total": int(state.get("rescues_created_total") or 0),
             "step_back_every_n_solves": step_back_every,
             "was_halted": report_was_halted,
         },
@@ -5358,6 +5562,7 @@ def prune_merged_artifacts(
     preserved_skipped: list[str] = []
     done_candidates: list[tuple[Path, int]] = []
     done_ids: list[str] = []
+    done_json_total = 0
 
     targets: tuple[tuple[Path, tuple[str, ...], bool, bool], ...] = (
         (cfg.paths.handoff_done, (".lean", ".log", ".json"), True, False),
@@ -5380,6 +5585,8 @@ def prune_merged_artifacts(
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
+            if is_done and suf == ".json":
+                done_json_total += 1
             eff_cutoff = cutoff if suf == ".lean" else meta_cutoff
             if st.st_mtime >= eff_cutoff:
                 continue
@@ -5411,6 +5618,8 @@ def prune_merged_artifacts(
         else:
             index_ok, indexed_ids = append_done_index_ids(cfg, done_ids, timeout_sec=10.0)
             if index_ok:
+                if done_json_total > 0:
+                    increment_critic_counters(cfg, min_bundles_total=done_json_total)
                 for fp, sz in done_candidates:
                     if _is_link_or_junction(fp):
                         continue

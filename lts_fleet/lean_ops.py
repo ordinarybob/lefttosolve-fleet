@@ -363,11 +363,13 @@ def index_track_upstream_statement(
     git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
 
     def _run_index_track() -> bool:
+        git_env = {**build_clean_subprocess_env(os.environ), "GIT_NO_LAZY_FETCH": "1"}
         ls_res = run_managed_subprocess(
             # Query index membership only. On Windows the sparse worktree scan
             # can exceed the timeout even for a single already-tracked path.
             [git_bin, "-C", str(oma_dir), "-c", "core.sparseCheckout=false",
              "ls-files", "--error-unmatch", "--", rel],
+            env=git_env,
             timeout=10,
         )
         if ls_res.returncode == 0:
@@ -382,6 +384,7 @@ def index_track_upstream_statement(
         for attempt, delay in enumerate((0.2, 0.5, 0.0)):
             res = run_managed_subprocess(
                 [git_bin, "-C", str(oma_dir), "add", "--", rel],
+                env=git_env,
                 timeout=10,
             )
             last_res = res
@@ -392,7 +395,8 @@ def index_track_upstream_statement(
                 # Only extend a sparse index for the exact, already-merged statement.
                 tree = run_managed_subprocess(
                     [git_bin, "-C", str(oma_dir), "ls-tree", "refs/remotes/upstream/main", "--", rel],
-                    env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, timeout=10,
+                    env=git_env,
+                    timeout=10,
                 )
                 if tree.returncode == 0 and not tree.timed_out and not is_link_or_junction(stmt_path):
                     try:
@@ -407,7 +411,7 @@ def index_track_upstream_statement(
                     if not matched_blob and b"\r\n" in data:
                         hash_res = run_managed_subprocess(
                             [git_bin, "-C", str(oma_dir), "hash-object", "--", rel],
-                            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+                            env=git_env,
                             timeout=10,
                         )
                         if hash_res.returncode == 0 and not hash_res.timed_out:
@@ -415,7 +419,9 @@ def index_track_upstream_statement(
                             matched_blob = tree_line == f"100644 blob {clean_oid}\t{rel}"
                     if matched_blob:
                         last_res = run_managed_subprocess(
-                            [git_bin, "-C", str(oma_dir), "add", "--sparse", "--", rel], timeout=10,
+                            [git_bin, "-C", str(oma_dir), "add", "--sparse", "--", rel],
+                            env=git_env,
+                            timeout=10,
                         )
                         if last_res.returncode == 0 and not last_res.timed_out:
                             return True

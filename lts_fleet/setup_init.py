@@ -2967,6 +2967,64 @@ def _ensure_oma_remotes_and_upstream(
                 warnings.append(warn_msg)
 
 
+def _strip_elan_bin_from_path(env: dict[str, str], cfg: FleetConfig) -> dict[str, str]:
+    """Remove `<elan_home>/bin` entries from `PATH` for bash probes that never execute Lean/Lake."""
+    out = dict(env)
+    raw_path = out.get("PATH")
+    if not isinstance(raw_path, str) or not raw_path:
+        return out
+
+    protected_sys_dirs: set[str] = {
+        os.path.normcase(os.path.normpath(d)).rstrip("\\/")
+        for d in ("/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin")
+    }
+    if sys.platform == "win32":
+        sys_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+        for sub in ("", "System32", "SysWOW64"):
+            p = Path(sys_root) / sub if sub else Path(sys_root)
+            protected_sys_dirs.add(os.path.normcase(os.path.normpath(str(p))).rstrip("\\/"))
+
+    raw_cands: list[str] = []
+    for raw_v in (out.get("ELAN_HOME"), os.environ.get("ELAN_HOME")):
+        s = str(raw_v or "").strip()
+        if s:
+            raw_cands.append(s)
+    tools_d = cfg.data.get("tools") if isinstance(cfg.data, dict) and isinstance(cfg.data.get("tools"), dict) else {}
+    cfg_elan = str(tools_d.get("elan_home") or "").strip()
+    if cfg_elan:
+        raw_cands.append(cfg_elan)
+    raw_cands.append(str(Path.home() / ".elan"))
+
+    elan_bins: set[str] = set()
+    for raw in raw_cands:
+        try:
+            p = Path(os.path.expandvars(raw)).expanduser()
+        except Exception:
+            continue
+        bases = [p]
+        try:
+            bases.append(p.resolve())
+        except OSError:
+            pass
+        for base in bases:
+            cands = [base / "bin"]
+            if base.name.lower() == "bin":
+                cands.append(base)
+            for b in cands:
+                norm_b = os.path.normcase(os.path.normpath(str(b))).rstrip("\\/")
+                if norm_b and norm_b not in protected_sys_dirs:
+                    elan_bins.add(norm_b)
+
+    if elan_bins:
+        kept = [
+            part
+            for part in raw_path.split(os.pathsep)
+            if part and os.path.normcase(os.path.normpath(part)).rstrip("\\/") not in elan_bins
+        ]
+        out["PATH"] = os.pathsep.join(kept)
+    return out
+
+
 def _resolve_doctor_oma_env(cfg: FleetConfig, bash_bin: str, td: Path | None) -> dict[str, str]:
     """Build `oma.sh` probe env using `shim_dir=td` when provided without mutating workspace shims."""
     params = inspect.signature(cfg.resolve_oma_env).parameters
@@ -2975,16 +3033,20 @@ def _resolve_doctor_oma_env(cfg: FleetConfig, bash_bin: str, td: Path | None) ->
     supports_create_shims = "create_shims" in params or has_varkw
     if td is not None:
         if supports_shim_dir:
-            return cfg.resolve_oma_env(cfg.paths.fc_root, bash_bin=bash_bin, shim_dir=td)
+            env = cfg.resolve_oma_env(cfg.paths.fc_root, bash_bin=bash_bin, shim_dir=td)
+            return _strip_elan_bin_from_path(env, cfg)
         orig_bin = cfg.paths.bin_dir
         cfg.paths.bin_dir = td
         try:
-            return cfg.resolve_oma_env(cfg.paths.fc_root, bash_bin=bash_bin)
+            env = cfg.resolve_oma_env(cfg.paths.fc_root, bash_bin=bash_bin)
+            return _strip_elan_bin_from_path(env, cfg)
         finally:
             cfg.paths.bin_dir = orig_bin
     if supports_create_shims:
-        return cfg.resolve_oma_env(cfg.paths.fc_root, bash_bin=bash_bin, create_shims=False)
-    return cfg.resolve_oma_env(cfg.paths.fc_root, bash_bin=bash_bin)
+        env = cfg.resolve_oma_env(cfg.paths.fc_root, bash_bin=bash_bin, create_shims=False)
+        return _strip_elan_bin_from_path(env, cfg)
+    env = cfg.resolve_oma_env(cfg.paths.fc_root, bash_bin=bash_bin)
+    return _strip_elan_bin_from_path(env, cfg)
 
 
 def _probe_backend_health(be: Any, *, timeout_sec: float = 8.0) -> dict[str, Any]:
@@ -3592,7 +3654,7 @@ def collect_doctor_report(
                 "backend",
                 "backend",
                 f"Custom backend plugin '{configured_prov}' skipped during passive doctor check: {exc}",
-                "Trust this workspace in ~/.lts-fleet/trusted_plugins.json or set LTS_FLEET_ALLOW_PLUGINS=1 to enable workspace plugins.",
+                "Trust this workspace via trust_workspace_plugins() (~/.lts-fleet/trusted_plugins.json) or add its root to LTS_FLEET_TRUSTED_PLUGIN_ROOTS to enable workspace plugins.",
             )
         except Exception as exc:
             add("err", "backend", "backend", f"Configured backend.provider failed to load: {exc}")
@@ -3853,6 +3915,7 @@ def collect_doctor_report(
             except OSError:
                 td_path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="lts_doc_shims_")))
                 oma_env = _resolve_doctor_oma_env(cfg, bash_bin, td_path)
+            oma_env = _strip_elan_bin_from_path(oma_env, cfg)
 
             probe_script = (
                 "python3 -c 'import sys; assert sys.version_info >= (3, 10)' >/dev/null 2>&1 "

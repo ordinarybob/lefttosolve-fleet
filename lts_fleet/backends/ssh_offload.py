@@ -32,9 +32,9 @@ from ..backend import (
 from ..config import (
     CONFIG_FIELD_BOUNDS,
     FleetConfig,
+    ensure_contained_path,
     is_link_or_junction,
     is_safe_ssh_key_path,
-    is_workspace_trusted_for_plugins,
     redact_text_secrets,
     sanitize_error_for_client,
 )
@@ -3765,7 +3765,7 @@ class SSHCompileBackend:
             raise ValueError(f"remote_fc_dir contains invalid control characters: {self.remote_fc_dir!r}")
         if any(ch in self.remote_oma_dir for ch in ("\x00", "\r", "\n")):
             raise ValueError(f"remote_oma_dir contains invalid control characters: {self.remote_oma_dir!r}")
-        trusted_ws = is_workspace_trusted_for_plugins(self.cfg.paths.root)
+        trusted_ws = self.cfg.is_trusted_for_plugins()
         raw_remote_py = (
             self.node_cfg["remote_python"]
             if ("remote_python" in self.node_cfg and self.node_cfg["remote_python"] is not None)
@@ -3920,7 +3920,7 @@ class SSHCompileBackend:
         connect_timeout_sec: int | None = None,
     ) -> list[str]:
         target = self._ssh_target()
-        trusted_ws = is_workspace_trusted_for_plugins(self.cfg.paths.root)
+        trusted_ws = self.cfg.is_trusted_for_plugins()
         ssh_bin = validate_ssh_bin(self.ssh_bin, allow_custom=True)
         extra_opts = (
             self.node_cfg["ssh_options"]
@@ -4206,29 +4206,71 @@ class SSHCompileBackend:
                 backend_name=self.name,
                 node_id=self.node_id,
             )
-        if not req.proof_path.is_file():
+        raw_oma = Path(req.oma_dir)
+        raw_proof = Path(req.proof_path)
+        proof_cand = raw_proof if raw_proof.is_absolute() else (raw_oma / raw_proof)
+        if is_link_or_junction(raw_oma) or is_link_or_junction(proof_cand):
             return VerifyResult(
                 exit_code=2,
                 elapsed_sec=0.0,
                 wait_sec=0.0,
-                output=f"ERROR: Proof file not found: {req.proof_path}",
+                output=f"ERROR: invalid request: refusing to verify proof through symlink/junction: {req.proof_path}",
                 backend_name=self.name,
                 node_id=self.node_id,
             )
-
-        oma_resolved = req.oma_dir.resolve()
-        proof_resolved = req.proof_path.resolve()
         try:
+            if proof_cand.is_relative_to(raw_oma):
+                cur = raw_oma
+                for part in proof_cand.relative_to(raw_oma).parts:
+                    cur = cur / part
+                    if part not in ("", ".", "..") and is_link_or_junction(cur):
+                        raise ValueError(
+                            f"Symlinks/junctions are not allowed under oma_dir: {req.proof_path!r}"
+                        )
+            proof_resolved = ensure_contained_path(
+                raw_proof,
+                raw_oma,
+                allow_missing=False,
+                require_file=True,
+            )
+            oma_resolved = raw_oma.resolve()
             target_rel = proof_resolved.relative_to(oma_resolved).as_posix()
-        except ValueError:
-            target_rel = f"proofs/{req.problem_id}.lean"
+        except ValueError as exc:
+            return VerifyResult(
+                exit_code=2,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output=f"ERROR: invalid request: {exc}",
+                backend_name=self.name,
+                node_id=self.node_id,
+            )
+        if is_link_or_junction(proof_resolved):
+            return VerifyResult(
+                exit_code=2,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output=f"ERROR: invalid request: refusing to verify proof through symlink/junction: {req.proof_path}",
+                backend_name=self.name,
+                node_id=self.node_id,
+            )
+        try:
+            proof_bytes = proof_resolved.read_bytes()
+        except OSError as exc:
+            return VerifyResult(
+                exit_code=2,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output=f"ERROR: invalid request: could not read proof file {req.proof_path}: {exc}",
+                backend_name=self.name,
+                node_id=self.node_id,
+            )
 
         local_tc = _local_toolchain_sha256(self.cfg, req.fc_dir)
         timeout_sec = int(req.timeout_sec or 1800)
         bundle: dict[str, Any] = {
             "action": "verify",
             "target_rel": target_rel,
-            "target_b64": base64.b64encode(proof_resolved.read_bytes()).decode("ascii"),
+            "target_b64": base64.b64encode(proof_bytes).decode("ascii"),
             "prereqs": _collect_verify_prereqs(req.oma_dir, req.fc_dir, proof_resolved),
             "max_heartbeats": 0,
             "timeout_sec": timeout_sec,

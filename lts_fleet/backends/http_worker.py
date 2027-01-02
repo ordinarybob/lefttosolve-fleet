@@ -55,11 +55,11 @@ from ..config import (
     REDACTED_SENTINEL,
     FleetConfig,
     derive_rss_cap_mb,
+    ensure_contained_path,
     file_lock,
     is_blocked_metadata_or_link_local_host,
     is_link_or_junction,
     is_loopback_host,
-    is_workspace_trusted_for_plugins,
     redact_text_secrets,
     replace_with_retry,
     sanitize_error_for_client,
@@ -2633,23 +2633,39 @@ class CompileWorkerServer(ThreadingHTTPServer):
                         rel_oma = rel[len("oma:"):]
                         try:
                             git_bin = self.cfg.tool_bin("git_bin", ("git",)) or "git"
-                            g_env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
-                            sp_kw: dict[str, Any] = {"capture_output": True, "text": True, "env": g_env, "timeout": 10}
-                            if sys.platform == "win32":
-                                sp_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                            ls_r = subprocess.run(
-                                [git_bin, "-C", str(self.oma_dir), "-c", "core.sparseCheckout=false", "ls-files", "--error-unmatch", "--", rel_oma],
-                                **sp_kw,
+                            g_env = _build_worker_subprocess_env(
+                                self.cfg.resolve_elan_env(clean_secrets=True),
+                                extra={"GIT_NO_LAZY_FETCH": "1"},
                             )
-                            if ls_r.returncode != 0:
-                                add_r = subprocess.run(
+                            ls_r = self._run_tracked_subprocess(
+                                [
+                                    git_bin,
+                                    "-C",
+                                    str(self.oma_dir),
+                                    "-c",
+                                    "core.sparseCheckout=false",
+                                    "ls-files",
+                                    "--error-unmatch",
+                                    "--",
+                                    rel_oma,
+                                ],
+                                cwd=self.oma_dir,
+                                env=g_env,
+                                timeout=10,
+                            )
+                            if ls_r.returncode != 0 and not getattr(ls_r, "timed_out", False) and not self.stop_event.is_set():
+                                add_r = self._run_tracked_subprocess(
                                     [git_bin, "-C", str(self.oma_dir), "add", "--sparse", "--", rel_oma],
-                                    **sp_kw,
+                                    cwd=self.oma_dir,
+                                    env=g_env,
+                                    timeout=10,
                                 )
-                                if add_r.returncode != 0:
-                                    subprocess.run(
+                                if add_r.returncode != 0 and not getattr(add_r, "timed_out", False) and not self.stop_event.is_set():
+                                    self._run_tracked_subprocess(
                                         [git_bin, "-C", str(self.oma_dir), "add", "--", rel_oma],
-                                        **sp_kw,
+                                        cwd=self.oma_dir,
+                                        env=g_env,
+                                        timeout=10,
                                     )
                         except Exception:
                             pass
@@ -2930,7 +2946,7 @@ class HTTPCompileBackend:
         self.cfg = cfg
         self.options = dict(options or {})
         self.node_cfg = self._resolve_node_cfg(node_cfg)
-        trusted_ws = is_workspace_trusted_for_plugins(self.cfg.paths.root)
+        trusted_ws = self.cfg.is_trusted_for_plugins()
         self.node_id = str(self.node_cfg.get("id") or self.options.get("id") or "http").strip() or "http"
         self.url = str(self.node_cfg.get("url") or self.options.get("url") or "").strip().rstrip("/")
         raw_allow_insecure = bool(
@@ -3425,28 +3441,70 @@ class HTTPCompileBackend:
 
     def verify(self, req: VerifyRequest) -> VerifyResult:
         t0 = time.monotonic()
-        if not req.proof_path.is_file():
+        raw_oma = Path(req.oma_dir)
+        raw_proof = Path(req.proof_path)
+        proof_cand = raw_proof if raw_proof.is_absolute() else (raw_oma / raw_proof)
+        if is_link_or_junction(raw_oma) or is_link_or_junction(proof_cand):
             return VerifyResult(
                 exit_code=2,
                 elapsed_sec=0.0,
                 wait_sec=0.0,
-                output=f"ERROR: Proof file not found: {req.proof_path}",
+                output=f"ERROR: invalid request: refusing to verify proof through symlink/junction: {req.proof_path}",
                 backend_name=self.name,
                 node_id=self.node_id,
             )
-
-        oma_resolved = req.oma_dir.resolve()
-        proof_resolved = req.proof_path.resolve()
         try:
+            if proof_cand.is_relative_to(raw_oma):
+                cur = raw_oma
+                for part in proof_cand.relative_to(raw_oma).parts:
+                    cur = cur / part
+                    if part not in ("", ".", "..") and is_link_or_junction(cur):
+                        raise ValueError(
+                            f"Symlinks/junctions are not allowed under oma_dir: {req.proof_path!r}"
+                        )
+            proof_resolved = ensure_contained_path(
+                raw_proof,
+                raw_oma,
+                allow_missing=False,
+                require_file=True,
+            )
+            oma_resolved = raw_oma.resolve()
             target_rel = proof_resolved.relative_to(oma_resolved).as_posix()
-        except ValueError:
-            target_rel = f"proofs/{req.problem_id}.lean"
+        except ValueError as exc:
+            return VerifyResult(
+                exit_code=2,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output=f"ERROR: invalid request: {exc}",
+                backend_name=self.name,
+                node_id=self.node_id,
+            )
+        if is_link_or_junction(proof_resolved):
+            return VerifyResult(
+                exit_code=2,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output=f"ERROR: invalid request: refusing to verify proof through symlink/junction: {req.proof_path}",
+                backend_name=self.name,
+                node_id=self.node_id,
+            )
+        try:
+            proof_bytes = proof_resolved.read_bytes()
+        except OSError as exc:
+            return VerifyResult(
+                exit_code=2,
+                elapsed_sec=0.0,
+                wait_sec=0.0,
+                output=f"ERROR: invalid request: could not read proof file {req.proof_path}: {exc}",
+                backend_name=self.name,
+                node_id=self.node_id,
+            )
 
         payload: dict[str, Any] = {
             "submitter_name": req.submitter_name,
             "problem_id": req.problem_id,
             "target_rel": target_rel,
-            "target_b64": base64.b64encode(proof_resolved.read_bytes()).decode("ascii"),
+            "target_b64": base64.b64encode(proof_bytes).decode("ascii"),
             "prereqs": _collect_verify_prereqs(req.oma_dir, req.fc_dir, proof_resolved),
             "timeout_sec": int(req.timeout_sec or 1800),
             "slot_wait_timeout_sec": self.slot_wait_timeout_sec,

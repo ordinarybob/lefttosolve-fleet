@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "repo": "ordinarybob/lefttosolve-fleet-pack",
-  "pack_version": "1.4.0",
-  "ref": "v1.4.0",
-  "manifest_sha256": "262763b431b4acceb8c3bdfb720a37193ee256a42a1e30552aa3c0cbd83e553a",
+  "pack_version": "1.4.1",
+  "ref": "v1.4.1",
+  "manifest_sha256": "be95dc5c19de1090a572986e26d73cbb09f9f7636ebfbbba3f9f0fab9f3e2009",
   "files": {
-    "knowledge/ANTI_PATTERNS.md": "010a3ae36c73a1bf05eb2868db030d03d52c27880c8a139c557f0a2185240b07",
-    "knowledge/FLEET_SOP.md": "4241a16c7dad784c43c64d6b8ca333e5a403347982a1c34e26779064a0c75d1a",
     "knowledge/LEAN4_PATTERNS.md": "38457b830d648291d09a3f13db7739db556f7e78d66ee8c3a3e01f1e9c5ee7d8",
-    "rules/discovery_priors.json": "9160505e8c35a8e70dc77af3001f0e687f3b474f9ae6eaecc4981203f2ca8f03",
+    "knowledge/FLEET_SOP.md": "96692becd47d071cad0435b37aecc6350aa8b04c7a18b402449489e5c2bec373",
+    "knowledge/ANTI_PATTERNS.md": "010a3ae36c73a1bf05eb2868db030d03d52c27880c8a139c557f0a2185240b07",
     "rules/failure_clusters.json": "01f9c8b6f644bb055b0ec60633974d1a0524bd897f19100aab26bec6f2d56711",
+    "rules/discovery_priors.json": "9160505e8c35a8e70dc77af3001f0e687f3b474f9ae6eaecc4981203f2ca8f03",
     "rules/safety_triggers.json": "d8973da8fcd341d08ead30d127a97c838b44e4c45e3795938e67129d6e2f6d3d"
   }
 }

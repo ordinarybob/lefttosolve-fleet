@@ -30,7 +30,6 @@ from .config import (
     _safe_finite_float,
     derive_rss_cap_mb,
     is_link_or_junction,
-    is_workspace_trusted_for_plugins,
     normalize_worker_id,
     redact_text_secrets,
     reject_json_constant,
@@ -888,6 +887,7 @@ class LocalBackend:
                 self.cfg,
                 budget=budget,
                 label=f"verify:{req.submitter_name}",
+                worker=req.submitter_name,
                 priority="shipping",
                 allow_budget_reload=True,
             )
@@ -1154,14 +1154,15 @@ def load_backend(cfg: FleetConfig, *, allow_plugins: bool | None = None) -> Comp
 
     if not is_builtin:
         allowed = (
-            is_workspace_trusted_for_plugins(cfg.paths.root)
+            cfg.is_trusted_for_plugins()
             if allow_plugins is None
             else bool(allow_plugins)
         )
         if not allowed:
             raise PermissionError(
                 f"Refusing to load untrusted workspace plugin backend {provider!r}. "
-                "Opt in via LTS_FLEET_ALLOW_PLUGINS=1 or trust this workspace explicitly."
+                "Trust this workspace explicitly via trust_workspace_plugins(...) or "
+                "opt in via path-scoped LTS_FLEET_TRUSTED_PLUGIN_ROOTS."
             )
         _activate_workspace_plugins(cfg.paths.plugins_dir)
 
