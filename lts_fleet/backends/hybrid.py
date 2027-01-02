@@ -157,17 +157,32 @@ def _classify_failover(res: Any) -> str:
     return ""
 
 
-def _with_node_id(res: Any, node_id: str, *, backend_name: str | None = None) -> Any:
-    """Return a copy of `res` with `node_id` (and optional `backend_name`) set without mutating shared objects."""
+def _with_node_id(
+    res: Any,
+    node_id: str,
+    *,
+    backend_name: str | None = None,
+    via_backend: str | None = None,
+    fallback_from: str | None = None,
+) -> Any:
+    """Return a copy of `res` with `node_id` and routing provenance set without mutating shared objects."""
     if is_dataclass(res) and not isinstance(res, type):
         updates: dict[str, Any] = {"node_id": node_id}
         if backend_name is not None and hasattr(res, "backend_name"):
             updates["backend_name"] = backend_name
+        if via_backend is not None and hasattr(res, "via_backend"):
+            updates["via_backend"] = via_backend
+        if fallback_from is not None and hasattr(res, "fallback_from"):
+            updates["fallback_from"] = fallback_from
         return replace(res, **updates)
     try:
         res.node_id = node_id
         if backend_name is not None and hasattr(res, "backend_name"):
             res.backend_name = backend_name
+        if via_backend is not None and hasattr(res, "via_backend"):
+            res.via_backend = via_backend
+        if fallback_from is not None and hasattr(res, "fallback_from"):
+            res.fallback_from = fallback_from
     except Exception:
         pass
     return res
@@ -763,7 +778,6 @@ class HybridBackend:
         tried_local = False
         last_err = ""
         last_skip_res: CompileResult | VerifyResult | None = None
-        verify_backend_name = self.name if operation == "verify" else None
 
         for entry in candidates:
             if not entry.is_remote:
@@ -791,7 +805,7 @@ class HybridBackend:
                 last_err = out_msg or f"{entry.node_id}: exit {getattr(res, 'exit_code', '')}"
                 continue
             if action == "skip":
-                last_skip_res = _with_node_id(res, entry.node_id, backend_name=verify_backend_name)
+                last_skip_res = _with_node_id(res, entry.node_id, via_backend=self.name)
                 last_err = sanitize_error_for_client(getattr(res, "output", "") or "", max_len=240)
                 continue
 
@@ -802,7 +816,7 @@ class HybridBackend:
             elif not _PERMANENT_HTTP_FAIL_RE.search(out_msg):
                 # Node executed normally (proof failure / non-4xx error); clear half-open state without warming.
                 self._mark_success(entry, root_key, 0.0, record_warm=False)
-            return _with_node_id(res, entry.node_id, backend_name=verify_backend_name)
+            return _with_node_id(res, entry.node_id, via_backend=self.name)
 
         with self._lock:
             has_local_node = any(not n.is_remote for n in self._nodes)
@@ -816,7 +830,7 @@ class HybridBackend:
         ):
             local_be = LocalBackend(self.cfg, options=self._fallback_options())
             res = local_be.compile(req) if operation == "compile" else local_be.verify(req)
-            return _with_node_id(res, "local", backend_name=verify_backend_name)
+            return _with_node_id(res, "local", via_backend=self.name, fallback_from=self.name)
 
         if last_skip_res is not None:
             return last_skip_res
@@ -835,6 +849,7 @@ class HybridBackend:
                 diagnostics=[],
                 backend_name=self.name,
                 node_id="none",
+                via_backend=self.name,
             )
         return VerifyResult(
             exit_code=75,
@@ -843,6 +858,7 @@ class HybridBackend:
             output=msg,
             backend_name=self.name,
             node_id="none",
+            via_backend=self.name,
         )
 
     def compile(self, req: CompileRequest) -> CompileResult:

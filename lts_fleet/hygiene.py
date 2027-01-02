@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import claims, discover, rescue, wedge
+from . import claims, discover, rescue, resources, wedge
 from .config import (
     CONFIG_FIELD_BOUNDS,
     DEFAULT_MAX_PROOF_BYTES,
@@ -224,6 +224,15 @@ _ANSI_STRIP_RE = re.compile(
 )
 _WIN_DRIVE_BACKSLASH_RE = re.compile(r"[A-Za-z]:\\")
 _PYTHON_VERSIONED_EXE_RE = re.compile(r"^pythonw?3(?:\.\d+)?(?:\.exe)?$")
+_PYTHON_EXE_RE = re.compile(r"^pythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?$")
+_MACOS_LSTART_RE = re.compile(
+    r"^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
+    r"\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}$"
+)
+_BOUNDARY_SCRATCH_REL_RE = re.compile(r"^solver-([a-z0-9_-]+)/scratch/", re.I)
+_WIN_CIM_TICK_TOLERANCE = 1000
+_SINGLE_PROC_SCRATCH_CPU_SEC = 180.0
 _ALLOWED_WORKER_EXECUTABLES: frozenset[str] = frozenset(
     {
         "lean",
@@ -868,12 +877,102 @@ def _normalized_exe_name(token: str) -> str:
     return tok.rsplit("/", 1)[-1].lower()
 
 
+def _is_python_executable(token: str) -> bool:
+    """Return True iff `token` basename is an actual Python executable."""
+    base = _normalized_exe_name(token)
+    return bool(base and _PYTHON_EXE_RE.fullmatch(base))
+
+
+def _extract_python_script_token(tokens: list[str]) -> str:
+    """Return the script entrypoint token from a parsed Python argv, or '' for -c/-m/non-Python."""
+    if not tokens or not _is_python_executable(tokens[0]):
+        return ""
+    args = tokens[1:]
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return args[i + 1] if (i + 1) < len(args) else ""
+        if tok in ("-c", "-m") or tok.startswith("-c") or tok.startswith("-m"):
+            return ""
+        if tok in _PYTHON_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok
+    return ""
+
+
+def _is_python_mp_spawn_tokens(tokens: list[str]) -> bool:
+    """Return True iff parsed argv invokes Python `-c` running `multiprocessing.spawn`."""
+    if not tokens or not _is_python_executable(tokens[0]):
+        return False
+    args = tokens[1:]
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return False
+        if tok == "-c":
+            return (i + 1) < len(args) and "multiprocessing.spawn" in args[i + 1].lower()
+        if tok.startswith("-c") and len(tok) > 2:
+            return "multiprocessing.spawn" in tok[2:].lower()
+        if tok == "-m" or tok.startswith("-m"):
+            return False
+        if tok in _PYTHON_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return False
+    return False
+
+
+def _extract_scratch_worker_from_token(token: str, prefixes: tuple[str, ...]) -> tuple[str, bool]:
+    """If `token` lies strictly under `<workspace>/workers/solver-<w>/scratch/`, return `(w, is_keep)`."""
+    raw = str(token or "").strip().strip('"').strip("'")
+    if not raw or not prefixes:
+        return "", False
+    norm = raw.replace("\\", "/")
+    if sys.platform == "win32" and norm.startswith("//?/"):
+        norm = norm[4:]
+    norm = os.path.normpath(norm).replace("\\", "/")
+    if sys.platform == "win32":
+        norm = norm.lower()
+    for pref in prefixes:
+        if not norm.startswith(pref):
+            continue
+        rel = norm[len(pref) :]
+        m = _BOUNDARY_SCRATCH_REL_RE.match(rel)
+        if m:
+            wid = m.group(1).lower()
+            after_scratch = rel[m.end() :]
+            is_keep = after_scratch == "keep" or after_scratch.startswith("keep/")
+            return wid, is_keep
+    return "", False
+
+
+def _match_workspace_scratch_worker(tokens: list[str], prefixes: tuple[str, ...]) -> tuple[str, bool]:
+    """Verify `tokens` is Python targeting `<workspace>/workers/solver-<w>/scratch/` and return `(w, is_keep)`."""
+    if not tokens or not prefixes or not _is_python_executable(tokens[0]):
+        return "", False
+    if not _tokens_match_workers_boundary(tokens, prefixes):
+        return "", False
+    script_tok = _extract_python_script_token(tokens)
+    if script_tok:
+        return _extract_scratch_worker_from_token(script_tok, prefixes)
+    return _extract_scratch_worker_from_token(tokens[0], prefixes)
+
+
 def _is_allowed_worker_executable(token: str) -> bool:
     """Return True iff `token` names an allowlisted worker/compiler executable."""
     base = _normalized_exe_name(token)
     if not base:
         return False
-    if base in _ALLOWED_WORKER_EXECUTABLES or _PYTHON_VERSIONED_EXE_RE.fullmatch(base):
+    if base in _ALLOWED_WORKER_EXECUTABLES or _PYTHON_VERSIONED_EXE_RE.fullmatch(base) or _PYTHON_EXE_RE.fullmatch(base):
         return True
     for ext in (".exe", ".cmd", ".bat"):
         if base.endswith(ext) and base[: -len(ext)] in _ALLOWED_WORKER_EXECUTABLES:
@@ -912,7 +1011,7 @@ def _tokens_match_workers_boundary(tokens: list[str], prefixes: tuple[str, ...])
             break
 
     args = tokens[1:]
-    if stem in ("python", "python3", "pythonw") or _PYTHON_VERSIONED_EXE_RE.fullmatch(base):
+    if stem in ("python", "python3", "pythonw") or _PYTHON_VERSIONED_EXE_RE.fullmatch(base) or _PYTHON_EXE_RE.fullmatch(base):
         i = 0
         while i < len(args):
             tok = args[i]
@@ -1088,7 +1187,36 @@ def _known_live_ticket_and_interactive_pids(cfg: FleetConfig) -> set[int]:
     return pids
 
 
-def _known_live_daemon_pids(cfg: FleetConfig) -> set[int]:
+def _is_pool_daemon_record(path: Path, meta: dict[str, Any]) -> bool:
+    if path.suffix.lower() != ".json":
+        return False
+    if path.name.startswith("pool_"):
+        return True
+    return str(meta.get("kind") or "").strip().lower() == "pool"
+
+
+def _known_live_pool_daemon_pids(cfg: FleetConfig) -> set[int]:
+    """Collect PIDs of currently live solver pool daemons (`daemons/pool_*.json`)."""
+    pids: set[int] = set()
+    if not cfg.paths.daemons_dir.is_dir() or is_link_or_junction(cfg.paths.daemons_dir):
+        return pids
+    for path in sorted(cfg.paths.daemons_dir.glob("*.json")):
+        meta = _read_json_dict(path)
+        if meta is None or not _is_pool_daemon_record(path, meta):
+            continue
+        raw_pid = meta.get("pid")
+        if isinstance(raw_pid, bool):
+            continue
+        try:
+            pid = int(raw_pid or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0 and lock_owner_is_alive(meta):
+            pids.add(pid)
+    return pids
+
+
+def _known_live_daemon_pids(cfg: FleetConfig, *, include_pools: bool = True) -> set[int]:
     """Collect PIDs of all currently live managed and foreground fleet daemons."""
     pids: set[int] = set()
     candidates: list[Path] = []
@@ -1107,6 +1235,8 @@ def _known_live_daemon_pids(cfg: FleetConfig) -> set[int]:
         meta = _read_json_dict(path)
         if meta is None:
             continue
+        if not include_pools and _is_pool_daemon_record(path, meta):
+            continue
         raw_pid = meta.get("pid")
         if isinstance(raw_pid, bool):
             continue
@@ -1118,6 +1248,69 @@ def _known_live_daemon_pids(cfg: FleetConfig) -> set[int]:
             pids.add(pid)
 
     return pids
+
+
+def _protected_pid_roots(cfg: FleetConfig, *, include_pools: bool = True) -> set[int]:
+    """Return live daemon, compile-slot, and ticket/interactive owner PIDs protected from reaping."""
+    return (
+        _known_live_daemon_pids(cfg, include_pools=include_pools)
+        | _known_live_compile_slot_pids(cfg)
+        | _known_live_ticket_and_interactive_pids(cfg)
+    )
+
+
+def _proc_start_order_key(proc: dict[str, Any]) -> int | None:
+    """Return a monotonically increasing creation-time integer key for ancestry checks, or None."""
+    raw = str(proc.get("proc_start") or "").strip()
+    if raw:
+        if raw.isascii() and raw.isdigit():
+            return int(raw)
+        if _MACOS_LSTART_RE.fullmatch(raw):
+            try:
+                return int(
+                    datetime.strptime(raw, "%a %b %d %H:%M:%S %Y")
+                    .replace(tzinfo=timezone.utc)
+                    .timestamp()
+                )
+            except ValueError:
+                return None
+    raw_ct = proc.get("creation_ticks")
+    if raw_ct is not None and not isinstance(raw_ct, bool):
+        try:
+            ct_val = int(raw_ct)
+            if ct_val > 0:
+                return ct_val
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _resolve_win_proc_start(pid: int, item: dict[str, Any]) -> tuple[str | None, int]:
+    """Resolve enumeration-time Win32 `proc_start` and CIM `creation_ticks`.
+
+    Returns `(proc_start, creation_ticks)`, where `proc_start is None` indicates `pid` was
+    recycled between CIM enumeration and `process_start_id(pid)` so the stale row must be skipped.
+    """
+    raw_cim = item.get("CreationTicks")
+    cim_ticks = 0
+    if raw_cim is not None and not isinstance(raw_cim, bool):
+        try:
+            parsed_cim = int(raw_cim)
+            if parsed_cim > 0:
+                cim_ticks = parsed_cim
+        except (TypeError, ValueError):
+            cim_ticks = 0
+    raw_ps = str(item.get("ProcStart") or "").strip()
+    if raw_ps:
+        return raw_ps, cim_ticks
+    if cim_ticks > 0:
+        exact = process_start_id(pid).strip()
+        if exact and exact.isascii() and exact.isdigit():
+            if abs(int(exact) - cim_ticks) <= _WIN_CIM_TICK_TOLERANCE:
+                return exact, cim_ticks
+            return None, 0
+        return "", cim_ticks
+    return "", 0
 
 
 def _build_children_map(procs: list[dict[str, Any]]) -> dict[int, list[int]]:
@@ -1200,38 +1393,51 @@ def _os_descendant_pids(roots: set[int]) -> tuple[set[int], bool]:
         except Exception:
             ok = False
     elif sys.platform == "win32":
-        ps_bin = shutil.which("powershell") or shutil.which("pwsh") or "powershell"
-        ps_cmd = (
-            "$ErrorActionPreference='Stop'; "
-            "@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId) | "
-            "ConvertTo-Json -Compress"
-        )
         try:
-            res = subprocess.run(
-                [ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                check=False,
-                **hidden_subprocess_kwargs(),
-            )
-            if res.returncode == 0 and (res.stdout or "").strip():
-                parsed = json.loads(res.stdout)
-                items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    try:
-                        cp = int(item.get("ProcessId") or 0)
-                        pp = int(item.get("ParentProcessId") or 0)
+            import ctypes
+            from ctypes import wintypes
+
+            TH32CS_SNAPPROCESS = 0x00000002
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+            class _PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32FirstW.restype = wintypes.BOOL
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32NextW.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+
+            snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            if snap and snap != INVALID_HANDLE_VALUE:
+                try:
+                    pe = _PROCESSENTRY32W()
+                    pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                    more = k32.Process32FirstW(snap, ctypes.byref(pe))
+                    while more:
+                        cp = int(pe.th32ProcessID)
+                        pp = int(pe.th32ParentProcessID)
                         if cp > 0 and pp > 0 and cp != pp:
                             children.setdefault(pp, []).append(cp)
-                    except (TypeError, ValueError):
-                        continue
-                ok = True
-            elif res.returncode == 0:
+                        more = k32.Process32NextW(snap, ctypes.byref(pe))
+                finally:
+                    k32.CloseHandle(snap)
                 ok = True
         except Exception:
             ok = False
@@ -1273,6 +1479,9 @@ def _enumerate_processes_linux() -> tuple[list[dict[str, Any]], str]:
             if state_ch == "Z":
                 continue
             ppid = int(fields[1])
+            proc_start = fields[19].strip()
+            if not proc_start:
+                continue
             rss_pages = int(fields[21])
             rss_mb = round((max(0, rss_pages) * page_size) / (1024.0 * 1024.0), 2)
         except (OSError, ValueError):
@@ -1292,6 +1501,7 @@ def _enumerate_processes_linux() -> tuple[list[dict[str, Any]], str]:
                 "ppid": ppid,
                 "rss_mb": rss_mb,
                 "cmdline": cmdline,
+                "proc_start": proc_start,
             }
         )
     return procs, ""
@@ -1300,11 +1510,12 @@ def _enumerate_processes_linux() -> tuple[list[dict[str, Any]], str]:
 def _enumerate_processes_macos() -> tuple[list[dict[str, Any]], str]:
     try:
         res = subprocess.run(
-            ["ps", "-axo", "pid=,ppid=,rss=,command="],
+            ["ps", "-axo", "pid=,ppid=,rss=,lstart=,command="],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
             timeout=10,
             check=False,
             **hidden_subprocess_kwargs(),
@@ -1326,13 +1537,23 @@ def _enumerate_processes_macos() -> tuple[list[dict[str, Any]], str]:
             rss_kb = int(parts[2])
         except ValueError:
             continue
-        cmdline = parts[3].strip() if len(parts) >= 4 else ""
+        rest = parts[3].strip() if len(parts) >= 4 else ""
+        proc_start = ""
+        cmdline = rest
+        if rest:
+            lparts = rest.split(None, 5)
+            if len(lparts) >= 5:
+                cand_lstart = " ".join(lparts[:5])
+                if _MACOS_LSTART_RE.fullmatch(cand_lstart):
+                    proc_start = cand_lstart
+                    cmdline = lparts[5].strip() if len(lparts) >= 6 else ""
         procs.append(
             {
                 "pid": pid,
                 "ppid": ppid,
                 "rss_mb": round(max(0, rss_kb) / 1024.0, 2),
                 "cmdline": cmdline,
+                "proc_start": proc_start,
             }
         )
     return procs, ""
@@ -1344,6 +1565,7 @@ def _enumerate_processes_windows() -> tuple[list[dict[str, Any]], str]:
         "$ErrorActionPreference='Stop'; "
         "@(Get-CimInstance Win32_Process | "
         "Select-Object ProcessId,ParentProcessId,WorkingSetSize,"
+        "@{Name='CreationTicks';Expression={if($null -ne $_.CreationDate){try{$_.CreationDate.ToFileTimeUtc()}catch{0}}else{0}}},"
         r"@{Name='CommandLine';Expression={if($null -ne $_.CommandLine){$_.CommandLine -replace '[\x00-\x1f]',' '}else{''}}}) | "
         "ConvertTo-Json -Compress"
     )
@@ -1388,20 +1610,25 @@ def _enumerate_processes_windows() -> tuple[list[dict[str, Any]], str]:
             ppid = int(item.get("ParentProcessId") or 0)
         except (TypeError, ValueError):
             continue
+        proc_start, creation_ticks = _resolve_win_proc_start(pid, item)
+        if proc_start is None:
+            continue
         ws_raw = item.get("WorkingSetSize") or 0
         try:
             rss_mb = round(max(0.0, float(ws_raw)) / (1024.0 * 1024.0), 2)
         except (TypeError, ValueError):
             rss_mb = 0.0
         cmdline = re.sub(r"[\x00-\x1f]+", " ", str(item.get("CommandLine") or "")).strip()
-        procs.append(
-            {
-                "pid": pid,
-                "ppid": ppid,
-                "rss_mb": rss_mb,
-                "cmdline": cmdline,
-            }
-        )
+        entry: dict[str, Any] = {
+            "pid": pid,
+            "ppid": ppid,
+            "rss_mb": rss_mb,
+            "cmdline": cmdline,
+            "proc_start": proc_start,
+        }
+        if creation_ticks > 0:
+            entry["creation_ticks"] = creation_ticks
+        procs.append(entry)
     return procs, ""
 
 
@@ -1418,29 +1645,21 @@ def _enumerate_processes() -> tuple[list[dict[str, Any]], str]:
 
 def _terminate_verified_pid(pid: int, *, expected_start: str = "") -> bool:
     """Terminate one strictly verified PID (never by generic process name)."""
-    if pid <= 1 or pid == os.getpid():
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
         return False
     own_ppid = os.getppid() if hasattr(os, "getppid") else 0
     if own_ppid > 0 and pid == own_ppid:
         return False
-    if not expected_start:
-        return False
-    cur_start = process_start_id(pid)
-    if not cur_start or cur_start != expected_start:
+    exp_start = str(expected_start or "").strip()
+    if not exp_start:
         return False
 
     if sys.platform == "win32":
-        try:
-            res = subprocess.run(
-                ["taskkill", "/F", "/PID", str(pid)],
-                capture_output=True,
-                timeout=10,
-                check=False,
-                **hidden_subprocess_kwargs(),
-            )
-            return res.returncode == 0 or not pid_is_alive(pid, treat_permission_error_alive=False)
-        except Exception:
-            return False
+        return bool(resources._win_terminate_process(pid, expected_start_id=exp_start))
+
+    cur_start = process_start_id(pid)
+    if not cur_start or cur_start != exp_start:
+        return False
 
     try:
         os.kill(pid, signal.SIGTERM)
@@ -1456,7 +1675,7 @@ def _terminate_verified_pid(pid: int, *, expected_start: str = "") -> bool:
         time.sleep(0.05)
 
     cur_start = process_start_id(pid)
-    if not cur_start or cur_start != expected_start:
+    if not cur_start or cur_start != exp_start:
         return True
 
     try:
@@ -1657,11 +1876,7 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
     own_pid = os.getpid()
     own_ppid = os.getppid() if hasattr(os, "getppid") else 0
     children_by_ppid = _build_children_map(procs)
-    tree_roots = (
-        _known_live_daemon_pids(cfg)
-        | _known_live_compile_slot_pids(cfg)
-        | _known_live_ticket_and_interactive_pids(cfg)
-    )
+    tree_roots = _protected_pid_roots(cfg)
     protected_pids = _expand_descendant_pids(tree_roots, children_by_ppid)
     protected_pids.add(own_pid)
     if own_ppid > 1:
@@ -1671,7 +1886,7 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
     matched_count = 0
     flagged: list[dict[str, Any]] = []
     reaped: list[dict[str, Any]] = []
-    os_desc_cache: dict[frozenset[int], tuple[set[int], bool]] = {}
+    tree_mutated = False
     sweep_err = ""
 
     for proc in procs:
@@ -1730,42 +1945,31 @@ def sweep_worker_orphans(cfg: FleetConfig, *, enforce: bool = False) -> dict[str
         flagged.append(entry)
 
         if enforce:
-            if pid <= 1 or pid == os.getpid() or (own_ppid > 1 and pid == own_ppid):
+            if pid <= 1 or pid == own_pid or (own_ppid > 1 and pid == own_ppid):
                 continue
-            if "proc_start" in proc:
-                captured_start = str(proc.get("proc_start") or "").strip()
-            else:
-                captured_start = process_start_id(pid).strip()
+            captured_start = str(proc.get("proc_start") or "").strip()
             if not captured_start:
                 continue
             cur_start = process_start_id(pid).strip()
             if not cur_start or cur_start != captured_start:
                 continue
-            # Check static snapshot protection before issuing a live OS descendant query.
-            fresh_roots = (
-                _known_live_daemon_pids(cfg)
-                | _known_live_compile_slot_pids(cfg)
-                | _known_live_ticket_and_interactive_pids(cfg)
-            )
-            fresh_protected = _expand_descendant_pids(fresh_roots, children_by_ppid)
-            fresh_protected.add(own_pid)
-            if own_ppid > 1:
-                fresh_protected.add(own_ppid)
-            if pid in fresh_protected:
+            fresh_roots = _protected_pid_roots(cfg)
+            if pid in fresh_roots:
                 continue
+            if not tree_mutated:
+                snap_protected = _expand_descendant_pids(fresh_roots, children_by_ppid)
+                if pid in snap_protected:
+                    continue
             if fresh_roots:
-                roots_key = frozenset(fresh_roots)
-                cached_desc = os_desc_cache.get(roots_key)
-                if cached_desc is None:
-                    cached_desc = _os_descendant_pids(fresh_roots)
-                    os_desc_cache[roots_key] = cached_desc
-                os_desc_pids, os_desc_ok = cached_desc
+                os_desc_pids, os_desc_ok = _os_descendant_pids(fresh_roots)
                 if not os_desc_ok:
                     sweep_err = "os_descendant_query_failed"
                     continue
                 if pid in os_desc_pids:
                     continue
             if _terminate_verified_pid(pid, expected_start=captured_start):
+                tree_mutated = True
+                children_by_ppid = {}
                 reaped.append(entry)
                 try:
                     log_event(
@@ -4521,17 +4725,40 @@ def _drain_stranded_offline_submitters(
 
 
 _SCRATCH_HOG_NUDGE_COOLDOWN_SEC = 1800.0
-_SCRATCH_WORKER_RE = re.compile(r"workers[\\/]+solver-([a-z0-9_-]+)[\\/]+scratch[\\/]", re.I)
+
+
+def _parse_ps_cputime_sec(text: str) -> float:
+    """Parse POSIX `ps` cumulative CPU time (`[[DD-]HH:]MM:SS[.ss]`) into seconds."""
+    s = str(text or "").strip()
+    if not s:
+        return 0.0
+    days = 0.0
+    if "-" in s:
+        d_part, s = s.split("-", 1)
+        try:
+            days = float(d_part)
+        except ValueError:
+            return 0.0
+    parts = s.split(":")
+    try:
+        if len(parts) == 3:
+            return days * 86400.0 + float(parts[0]) * 3600.0 + float(parts[1]) * 60.0 + float(parts[2])
+        if len(parts) == 2:
+            return days * 86400.0 + float(parts[0]) * 60.0 + float(parts[1])
+        return days * 86400.0 + float(parts[0])
+    except ValueError:
+        return 0.0
 
 
 def _list_procs_with_cpu() -> list[dict[str, Any]]:
-    """Enumerate processes with cumulative CPU seconds (best-effort across Win32/Linux/macOS)."""
+    """Enumerate processes with cumulative CPU seconds and start IDs across Win32/Linux/macOS."""
     if sys.platform == "win32":
         ps_bin = shutil.which("powershell") or shutil.which("pwsh") or "powershell"
         ps_cmd = (
             "$ErrorActionPreference='Stop'; "
             "@(Get-CimInstance Win32_Process | "
             "Select-Object ProcessId,ParentProcessId,Name,KernelModeTime,UserModeTime,"
+            "@{Name='CreationTicks';Expression={if($null -ne $_.CreationDate){try{$_.CreationDate.ToFileTimeUtc()}catch{0}}else{0}}},"
             r"@{Name='CommandLine';Expression={if($null -ne $_.CommandLine){$_.CommandLine -replace '[\x00-\x1f]',' '}else{''}}}) | "
             "ConvertTo-Json -Compress"
         )
@@ -4560,13 +4787,20 @@ def _list_procs_with_cpu() -> list[dict[str, Any]]:
                     cpu_s = (float(it.get("KernelModeTime") or 0) + float(it.get("UserModeTime") or 0)) / 1e7
                 except (TypeError, ValueError):
                     continue
-                out.append({
+                proc_start, creation_ticks = _resolve_win_proc_start(pid, it)
+                if proc_start is None:
+                    continue
+                rec: dict[str, Any] = {
                     "pid": pid,
                     "ppid": ppid,
                     "name": str(it.get("Name") or ""),
                     "cpu_sec": cpu_s,
-                    "cmdline": str(it.get("CommandLine") or ""),
-                })
+                    "cmdline": re.sub(r"[\x00-\x1f]+", " ", str(it.get("CommandLine") or "")).strip(),
+                    "proc_start": proc_start,
+                }
+                if creation_ticks > 0:
+                    rec["creation_ticks"] = creation_ticks
+                out.append(rec)
             return out
         except Exception:
             return []
@@ -4578,14 +4812,45 @@ def _list_procs_with_cpu() -> list[dict[str, Any]]:
         clk = float(os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100)
         for p in procs:
             pid = int(p["pid"])
+            p_start = str(p.get("proc_start") or "").strip()
             try:
                 st_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
                 rp = st_txt.rfind(")")
                 if rp > 0:
                     flds = st_txt[rp + 2 :].split()
-                    cpu_by_pid[pid] = (float(flds[11]) + float(flds[12])) / clk
+                    if len(flds) >= 20:
+                        if p_start and flds[19].strip() != p_start:
+                            continue
+                        cpu_by_pid[pid] = (float(flds[11]) + float(flds[12])) / clk
             except (OSError, ValueError, IndexError):
                 continue
+    elif sys.platform == "darwin":
+        start_by_pid = {int(p["pid"]): str(p.get("proc_start") or "").strip() for p in procs}
+        try:
+            res = subprocess.run(
+                ["ps", "-axo", "pid=,time=,lstart="],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+                timeout=10,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if res.returncode == 0:
+                for ln in (res.stdout or "").splitlines():
+                    parts = ln.strip().split(None, 2)
+                    if len(parts) < 3 or not parts[0].isdigit():
+                        continue
+                    pid_i = int(parts[0])
+                    exp_s = start_by_pid.get(pid_i, "")
+                    got_s = " ".join(parts[2].split())
+                    if exp_s and got_s != exp_s:
+                        continue
+                    cpu_by_pid[pid_i] = _parse_ps_cputime_sec(parts[1])
+        except Exception:
+            pass
     return [
         {
             "pid": int(p["pid"]),
@@ -4593,6 +4858,7 @@ def _list_procs_with_cpu() -> list[dict[str, Any]]:
             "name": "",
             "cpu_sec": cpu_by_pid.get(int(p["pid"]), 0.0),
             "cmdline": str(p.get("cmdline") or ""),
+            "proc_start": str(p.get("proc_start") or ""),
         }
         for p in procs
     ]
@@ -4602,58 +4868,137 @@ def _reap_runaway_solver_scratch_procs(
     cfg: FleetConfig,
     *,
     max_cpu_sec: float = 60.0,
+    single_proc_max_cpu_sec: float = _SINGLE_PROC_SCRATCH_CPU_SEC,
     state: dict[str, Any] | None = None,
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Terminate verified runaway multiprocessing/scratch Python scripts strictly under workers/solver-*/."""
-    ws_workers = os.path.normcase(os.path.abspath(str(cfg.paths.workers_dir)))
+    """Terminate verified runaway multiprocessing/scratch Python scripts strictly under workers/solver-*/scratch/."""
+    hyg = _hygiene_cfg(cfg)
+    if not bool(hyg.get("orphan_guard_enabled", True)):
+        return []
+    _, prefixes = _worker_boundary_prefixes(cfg)
+    if not prefixes:
+        return []
     procs = _list_procs_with_cpu()
     if not procs:
         return []
-    by_pid = {int(p["pid"]): p for p in procs}
-    my_pid = os.getpid()
+
+    own_pid = os.getpid()
+    own_ppid = os.getppid() if hasattr(os, "getppid") else 0
+    children_by_ppid = _build_children_map(procs)
+    # Protect pool daemon PIDs directly without expanding their descendants so runaway
+    # scratch Python scripts spawned by live solver workers can still be reaped.
+    direct_pool_pids = _known_live_pool_daemon_pids(cfg)
+    tree_roots = _protected_pid_roots(cfg, include_pools=False)
+    protected_pids = _expand_descendant_pids(tree_roots, children_by_ppid) | direct_pool_pids
+    protected_pids.add(own_pid)
+    if own_ppid > 1:
+        protected_pids.add(own_ppid)
+
+    by_pid: dict[int, dict[str, Any]] = {}
+    for p in procs:
+        try:
+            p_id = int(p.get("pid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if p_id > 0:
+            by_pid[p_id] = p
+
     cur_now = time.time() if now is None else float(now)
     reaped: list[dict[str, Any]] = []
     nudged_workers: set[str] = set()
     nudge_map = state.setdefault("last_scratch_hog_nudge", {}) if isinstance(state, dict) else {}
+    tree_mutated = False
+    mp_cpu_threshold = float(max_cpu_sec)
+    single_cpu_threshold = max(mp_cpu_threshold, float(single_proc_max_cpu_sec))
 
     for p in procs:
-        pid = int(p["pid"])
-        if pid <= 0 or pid == my_pid:
+        try:
+            pid = int(p.get("pid") or 0)
+            cpu_sec = float(p.get("cpu_sec") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 1 or pid in protected_pids:
             continue
         cmd = str(p.get("cmdline") or "")
-        low_cmd = cmd.lower()
-        is_mp = "multiprocessing.spawn" in low_cmd
-        is_py_scratch = ("python" in str(p.get("name") or "").lower() or "python" in low_cmd) and bool(
-            _SCRATCH_WORKER_RE.search(cmd)
-        )
+        tokens = _tokenize_cmdline(cmd)
+        if not tokens or not _is_python_executable(tokens[0]):
+            continue
+
+        is_mp = _is_python_mp_spawn_tokens(tokens)
+        direct_wid, direct_keep = ("", False) if is_mp else _match_workspace_scratch_worker(tokens, prefixes)
+        if direct_keep:
+            continue
+        is_py_scratch = bool(direct_wid)
         if not (is_mp or is_py_scratch):
             continue
-        cpu_sec = float(p.get("cpu_sec") or 0.0)
-        if cpu_sec < max_cpu_sec:
+
+        eff_threshold = mp_cpu_threshold if is_mp else single_cpu_threshold
+        if cpu_sec < eff_threshold:
             continue
-        # Strictly verify ancestry/path belongs to this workspace's workers/solver-<w>/ tree.
-        worker_id = ""
-        cur: dict[str, Any] | None = p
-        for _ in range(8):
-            if cur is None:
-                break
-            c_cmd = str(cur.get("cmdline") or "")
-            m_w = _SCRATCH_WORKER_RE.search(c_cmd)
-            if m_w and ws_workers in os.path.normcase(c_cmd):
-                worker_id = m_w.group(1).lower()
-                break
-            ppid = int(cur.get("ppid") or 0)
-            cur = by_pid.get(ppid) if ppid and ppid != int(cur["pid"]) else None
+
+        worker_id = direct_wid
+        if is_mp:
+            # Walk ppid ancestry strictly enforcing child creation_time >= parent creation_time.
+            visited_anc: set[int] = {pid}
+            cur: dict[str, Any] | None = p
+            for _ in range(8):
+                if cur is None:
+                    break
+                try:
+                    cur_pid = int(cur.get("pid") or 0)
+                    ppid = int(cur.get("ppid") or 0)
+                except (TypeError, ValueError):
+                    break
+                if ppid <= 1 or ppid == cur_pid or ppid in visited_anc:
+                    break
+                parent = by_pid.get(ppid)
+                if parent is None:
+                    break
+                child_ord = _proc_start_order_key(cur)
+                parent_ord = _proc_start_order_key(parent)
+                if child_ord is None or parent_ord is None or child_ord < parent_ord:
+                    break
+                visited_anc.add(ppid)
+                p_tokens = _tokenize_cmdline(str(parent.get("cmdline") or ""))
+                anc_wid, anc_keep = _match_workspace_scratch_worker(p_tokens, prefixes)
+                if anc_wid:
+                    if not anc_keep:
+                        worker_id = anc_wid
+                    break
+                cur = parent
         if not worker_id:
             continue
-        start_id = process_start_id(pid)
-        if not start_id:
+
+        captured_start = str(p.get("proc_start") or "").strip()
+        if not captured_start:
             continue
+        cur_start = process_start_id(pid).strip()
+        if not cur_start or cur_start != captured_start:
+            continue
+
+        fresh_pool_pids = _known_live_pool_daemon_pids(cfg)
+        fresh_roots = _protected_pid_roots(cfg, include_pools=False)
+        if pid in fresh_roots or pid in fresh_pool_pids:
+            continue
+        if not tree_mutated:
+            snap_protected = _expand_descendant_pids(fresh_roots, children_by_ppid)
+            if pid in snap_protected:
+                continue
+        if fresh_roots:
+            os_desc_pids, os_desc_ok = _os_descendant_pids(fresh_roots)
+            if not os_desc_ok or pid in os_desc_pids:
+                continue
+
         try:
-            terminate_process_tree(pid, expected_start_id=start_id, grace_sec=1.0)
+            terminated = bool(terminate_process_tree(pid, expected_start_id=captured_start, grace_sec=1.0))
         except Exception:
             continue
+        if not terminated:
+            continue
+
+        tree_mutated = True
+        children_by_ppid = {}
         entry = {"pid": pid, "worker": worker_id, "cpu_sec": round(cpu_sec, 1), "kind": "mp_spawn" if is_mp else "scratch_py"}
         reaped.append(entry)
         try:
@@ -4679,7 +5024,7 @@ def _reap_runaway_solver_scratch_procs(
                         (
                             f"Hygiene stopped a local Python scratch process (PID {pid}, {entry['cpu_sec']:.0f}s CPU). "
                             "Do NOT create local virtualenvs or run multi-core/multiprocessing brute-force scripts on the host PC; "
-                            "keep local scratch checks single-process and under 15 seconds."
+                            "keep local scratch checks single-process and under 120 seconds."
                         ),
                         sender="hygiene",
                         severity="warn",
@@ -5509,7 +5854,7 @@ def run_hygiene_tick(
         halt = claims.halt_state(cfg)
         hyg = _hygiene_cfg(cfg)
         ov_cfg = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
-        is_halted = bool(halt.get("paused") or halt.get("blocked_external"))
+        is_halted = bool(halt.get("paused") or halt.get("project_paused") or halt.get("blocked_external"))
 
         nudge_argv_raw = ov_cfg.get("nudge_command_argv")
         if nudge_argv_raw:
@@ -6407,16 +6752,17 @@ def run_hygiene_tick(
                 except Exception as exc:
                     _record_tick_error(tick_errors, warnings, "mcp_auto_restart", exc)
 
-                try:
-                    from .daemon_ctl import list_managed_daemon_records as _list_recs
+                if bool(hyg.get("orphan_guard_enabled", True)):
+                    try:
+                        from .daemon_ctl import list_managed_daemon_records as _list_recs
 
-                    if any(
-                        rec.get("running") and rec.get("category") == "pool"
-                        for rec in _list_recs(cfg, include_core=False, include_overseers=False)
-                    ):
-                        _reap_runaway_solver_scratch_procs(cfg, max_cpu_sec=60.0, state=st, now=now)
-                except Exception as exc:
-                    _record_tick_error(tick_errors, warnings, "scratch_hog_reap", exc)
+                        if any(
+                            rec.get("running") and rec.get("category") == "pool"
+                            for rec in _list_recs(cfg, include_core=False, include_overseers=False)
+                        ):
+                            _reap_runaway_solver_scratch_procs(cfg, max_cpu_sec=60.0, state=st, now=now)
+                    except Exception as exc:
+                        _record_tick_error(tick_errors, warnings, "scratch_hog_reap", exc)
         except Exception as exc:
             _record_tick_error(tick_errors, warnings, "cooldowns_prune", exc)
 
@@ -6580,33 +6926,49 @@ def run_hygiene_tick(
                 _record_tick_error(tick_errors, warnings, "soundness_check", exc)
             st["last_spot_check_epoch"] = now
 
-        # Step 6: Scoped worker orphan & runaway-RSS guard
+        # Step 6: Scoped worker orphan & runaway-RSS guard (skipped while halted or provisioning)
         orphan_enabled = bool(hyg.get("orphan_guard_enabled", True))
         last_orphan = _finite_float(st.get("last_orphan_guard_epoch"), 0.0, min_value=0.0)
         orphan_guard: dict[str, Any] = {
             "ran": False,
             "enabled": orphan_enabled,
-            "enforce": orphan_enabled,
+            "enforce": orphan_enabled and not (is_halted or prov_live),
             "flagged": [],
             "reaped": [],
         }
         if orphan_enabled and (force_all or (now - last_orphan) >= _ORPHAN_GUARD_INTERVAL_SEC):
-            try:
-                orphan_guard = sweep_worker_orphans(cfg, enforce=True)
-                orphan_guard["enabled"] = True
-                if orphan_guard.get("error"):
-                    _record_tick_error(tick_errors, warnings, "orphan_guard", str(orphan_guard["error"]))
-            except Exception as exc:
-                _record_tick_error(tick_errors, warnings, "orphan_guard", exc)
+            orphan_skip_reasons: list[str] = []
+            if is_halted:
+                orphan_skip_reasons.append("halted")
+            if prov_live:
+                orphan_skip_reasons.append("provision_lock_live")
+            if orphan_skip_reasons:
                 orphan_guard = {
-                    "ran": True,
+                    "ran": False,
                     "enabled": True,
-                    "enforce": True,
+                    "enforce": False,
+                    "skipped": True,
+                    "reason": ",".join(orphan_skip_reasons),
                     "flagged": [],
                     "reaped": [],
-                    "error": _redact_text(str(exc))[:200],
                 }
-            st["last_orphan_guard_epoch"] = now
+            else:
+                try:
+                    orphan_guard = sweep_worker_orphans(cfg, enforce=True)
+                    orphan_guard["enabled"] = True
+                    if orphan_guard.get("error"):
+                        _record_tick_error(tick_errors, warnings, "orphan_guard", str(orphan_guard["error"]))
+                except Exception as exc:
+                    _record_tick_error(tick_errors, warnings, "orphan_guard", exc)
+                    orphan_guard = {
+                        "ran": True,
+                        "enabled": True,
+                        "enforce": True,
+                        "flagged": [],
+                        "reaped": [],
+                        "error": _redact_text(str(exc))[:200],
+                    }
+                st["last_orphan_guard_epoch"] = now
 
         # Step 7: Periodic maintenance (every 1800s or force_all; skipped during halt/provision/send/compile)
         last_prune = _finite_float(st.get("last_prune_epoch"), 0.0, min_value=0.0)

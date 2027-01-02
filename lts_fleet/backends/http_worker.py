@@ -25,6 +25,7 @@ import urllib.error
 import urllib.request
 import zlib
 from collections import deque
+from dataclasses import is_dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -3308,6 +3309,28 @@ class HTTPCompileBackend:
             return False, f"verify payload exceeds {_MAX_REQUEST_BYTES} byte worker body limit."
         return True, ""
 
+    def _mark_local_fallback(self, res: Any) -> Any:
+        """Preserve local execution identity while recording fallback provenance."""
+        if is_dataclass(res) and not isinstance(res, type):
+            updates: dict[str, Any] = {}
+            if hasattr(res, "backend_name"):
+                updates["backend_name"] = "local"
+            if hasattr(res, "node_id"):
+                updates["node_id"] = "local"
+            if hasattr(res, "fallback_from"):
+                updates["fallback_from"] = self.name
+            return replace(res, **updates) if updates else res
+        try:
+            if hasattr(res, "backend_name"):
+                res.backend_name = "local"
+            if hasattr(res, "node_id"):
+                res.node_id = "local"
+            if hasattr(res, "fallback_from"):
+                res.fallback_from = self.name
+        except Exception:
+            pass
+        return res
+
     def compile(self, req: CompileRequest) -> CompileResult:
         t0 = time.monotonic()
         if not req.file_path.is_file():
@@ -3354,7 +3377,7 @@ class HTTPCompileBackend:
                     f"{err or f'HTTP {status}'}; falling back to local backend.\n"
                 )
                 sys.stderr.flush()
-                return LocalBackend(self.cfg, options=self.options).compile(req)
+                return self._mark_local_fallback(LocalBackend(self.cfg, options=self.options).compile(req))
             return make_compile_result(
                 exit_code=75,
                 elapsed_sec=round(time.monotonic() - t0, 2),
@@ -3562,7 +3585,7 @@ class HTTPCompileBackend:
                     f"{err or f'HTTP {status}'}; falling back to local backend.\n"
                 )
                 sys.stderr.flush()
-                return LocalBackend(self.cfg, options=self.options).verify(req)
+                return self._mark_local_fallback(LocalBackend(self.cfg, options=self.options).verify(req))
             return VerifyResult(
                 exit_code=75,
                 elapsed_sec=round(time.monotonic() - t0, 2),
@@ -3623,7 +3646,7 @@ class HTTPCompileBackend:
                             f"longtail retry failed ({err2 or f'HTTP {status2}'}); falling back locally.\n"
                         )
                         sys.stderr.flush()
-                        return LocalBackend(self.cfg, options=self.options).verify(req)
+                        return self._mark_local_fallback(LocalBackend(self.cfg, options=self.options).verify(req))
                     return VerifyResult(
                         exit_code=75,
                         elapsed_sec=round(time.monotonic() - t0, 2),

@@ -362,21 +362,27 @@ class MockElement {
       key: ev.key || "",
       clientX: ev.clientX ?? 100,
       clientY: ev.clientY ?? 100,
+      pointerId: ev.pointerId,
+      pointerType: ev.pointerType,
+      buttons: ev.buttons,
       deltaY: ev.deltaY ?? 0,
       button: ev.button ?? 0,
       bubbles: ev.bubbles !== false,
       defaultPrevented: false,
+      _stopped: false,
       preventDefault() {
         this.defaultPrevented = true;
       },
-      stopPropagation() {},
+      stopPropagation() {
+        this._stopped = true;
+      },
     };
     let cur = this;
     while (cur) {
       event.currentTarget = cur;
       const fns = cur._listeners.get(event.type) || [];
       for (const fn of fns.slice()) fn(event);
-      if (!event.bubbles) break;
+      if (!event.bubbles || event._stopped) break;
       cur = cur.parentElement || (cur === this.ownerDocument?.body ? this.ownerDocument : null);
     }
     return event;
@@ -386,7 +392,7 @@ class MockElement {
   }
 }
 
-function makeSolverGraphSandbox({ apiImpl = null } = {}) {
+function makeSolverGraphSandbox({ apiImpl = null, getActiveTab = null, solverWeb = null } = {}) {
   const byId = new Map();
   const docListeners = new Map();
   const winListeners = new Map();
@@ -498,7 +504,14 @@ function makeSolverGraphSandbox({ apiImpl = null } = {}) {
       const idx = arr.indexOf(fn);
       if (idx !== -1) arr.splice(idx, 1);
     },
+    dispatchEvent(ev) {
+      const fns = winListeners.get(String(ev.type)) || [];
+      for (const fn of fns.slice()) fn(ev);
+    },
   };
+  if (solverWeb) {
+    window.LtsSolverWeb = solverWeb;
+  }
 
   const contextObj = {
     window,
@@ -577,7 +590,7 @@ function makeSolverGraphSandbox({ apiImpl = null } = {}) {
       fmtSec,
       harnessLabel,
       switchTab: (tab) => switchedTabs.push(tab),
-      getActiveTab: () => "solver-graph",
+      getActiveTab: typeof getActiveTab === "function" ? getActiveTab : () => "solver-graph",
       showToast: (msg, kind) => toasts.push({ msg, kind }),
     });
   }
@@ -948,4 +961,237 @@ test("loadIndex, filtering, loadProblem SVG/chips rendering, stale-response guar
   assert.equal(nodesGroup.querySelectorAll(".sg-node").length, 0);
   assert.equal(edgesGroup.querySelectorAll(".sg-edge").length, 0);
   assert.equal(contribBar.querySelectorAll(".sg-contrib-chip").length, 0);
+});
+
+test("raced local proof credits upstream winner, renders XSS-escaped Local Attempt (Raced), and computeGraphCounts reads summary counts", async () => {
+  const racedNode = {
+    id: "oeis-a9.R1",
+    parent_id: "oeis-a9",
+    short_label: "R1",
+    kind: "reduction",
+    depth: 1,
+    status: "proved_upstream",
+    is_local_fleet: false,
+    is_own_account: false,
+    author: {
+      handle: "winner42",
+      agent: "codex-upstream",
+      model: "gpt-6.5",
+      polarity: "prove",
+      points: 12,
+    },
+    local: {
+      worker: "z",
+      worker_label: 'solver-z"><script>alert(1)</script>',
+      harness: "codex",
+      local_status: "raced",
+      duration_sec: 19,
+      checks_pass: 3,
+      checks_total: 4,
+      proven_lemmas: 2,
+      proof_bytes: 1536,
+      rescue_note: '<img src=x onerror="alert(2)">raced local note',
+    },
+    statement: "Raced theorem statement",
+  };
+
+  // Also test a raced node where is_local_fleet is omitted so local_status === "raced" alone prevents local credit
+  const racedInferredNode = {
+    id: "oeis-a9.R2",
+    parent_id: "oeis-a9",
+    short_label: "R2",
+    kind: "reduction",
+    depth: 1,
+    status: "proved_upstream",
+    author: { handle: "otherwin", model: "claude-5", polarity: "prove" },
+    local: { worker: "a", worker_label: "solver-a", harness: "claude-code", local_status: "raced" },
+  };
+
+  const graphPayload = {
+    ok: true,
+    root_id: "oeis-a9",
+    problem: { id: "oeis-a9", title: "Raced Problem", category: "oeis", category_label: "OEIS", status: "proved_upstream" },
+    upstream_status: "live",
+    summary: {
+      total_nodes: 9,
+      proved_nodes: 7,
+      local_nodes: 3,
+      local_rescues: 2,
+      contributor_count: 4,
+    },
+    nodes: [
+      {
+        id: "oeis-a9",
+        parent_id: null,
+        short_label: "oeis-a9",
+        kind: "root",
+        depth: 0,
+        status: "proved_local",
+        is_local_fleet: true,
+        is_own_account: true,
+        author: { handle: "owner" },
+        local: { worker: "z", worker_label: "solver-z", harness: "codex", local_status: "accepted" },
+      },
+      racedNode,
+      racedInferredNode,
+    ],
+    edges: [
+      { source: "oeis-a9", target: "oeis-a9.R1" },
+      { source: "oeis-a9", target: "oeis-a9.R2" },
+    ],
+  };
+
+  const { sg, document } = makeSolverGraphSandbox({
+    apiImpl: async (_method, reqPath) => {
+      if (reqPath.startsWith("/api/solver-graph/problem")) {
+        return { status: 200, ok: true, data: graphPayload };
+      }
+      return { status: 200, ok: true, data: { ok: true } };
+    },
+  });
+
+  await sg.loadProblem("oeis-a9");
+
+  // 1) Raced nodes are treated as non-local upstream winners (isLocalFleetNode === false)
+  const r1El = document.getElementById("sg-nodes").querySelector('[data-node-id="oeis-a9.R1"]');
+  const r2El = document.getElementById("sg-nodes").querySelector('[data-node-id="oeis-a9.R2"]');
+  assert.ok(r1El && r2El);
+  assert.equal(r1El.classList.contains("is-local"), false);
+  assert.equal(r1El.classList.contains("is-local-fleet"), false);
+  assert.equal(r1El.classList.contains("is-upstream"), true);
+  assert.equal(r1El.getAttribute("data-contrib-key"), "user:winner42");
+  assert.equal(r1El.querySelector(".sg-node-sub").textContent, "@winner42");
+
+  assert.equal(r2El.classList.contains("is-local"), false);
+  assert.equal(r2El.classList.contains("is-upstream"), true);
+  assert.equal(r2El.getAttribute("data-contrib-key"), "user:otherwin");
+  assert.equal(r2El.querySelector(".sg-node-sub").textContent, "@otherwin");
+
+  // Contributor bar credits @winner42 (not solver-z) for R1, and filtering on @winner42 highlights R1
+  const chips = document.getElementById("sg-contrib-bar").querySelectorAll(".sg-contrib-chip");
+  const winnerChip = chips.find((c) => c.getAttribute("data-contrib-key") === "user:winner42");
+  const localZChip = chips.find((c) => c.getAttribute("data-contrib-key") === "local:z");
+  assert.ok(winnerChip, "Expected @winner42 contributor chip");
+  assert.ok(localZChip, "Expected local:z contributor chip for accepted root");
+  winnerChip.dispatchEvent({ type: "click" });
+  assert.equal(r1El.classList.contains("is-highlighted"), true);
+  assert.equal(r1El.classList.contains("is-dimmed"), false);
+  localZChip.dispatchEvent({ type: "click" });
+  assert.equal(r1El.classList.contains("is-dimmed"), true, "Filtering by local:z must dim raced node won by @winner42");
+
+  // 2) Tooltip renders BOTH upstream winner and XSS-escaped "Local Attempt (Raced)" section
+  const tipHtml = sg.formatNodeTooltipHtml(racedNode);
+  assert.equal(/<script\b|<img\b|<svg\b/i.test(tipHtml), false, "Raced tooltip must escape all HTML tags");
+  assert.match(tipHtml, /@winner42/);
+  assert.match(tipHtml, /gpt-6\.5/);
+  assert.match(tipHtml, /\+12/);
+  assert.match(tipHtml, /sg-tt-raced/);
+  assert.match(tipHtml, /Local Attempt \(Raced\)/);
+  assert.match(tipHtml, /solver-z&quot;&gt;&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(tipHtml, /&lt;img src=x onerror=&quot;alert\(2\)&quot;&gt;raced local note/);
+
+  // 3) computeGraphCounts reads summary.proved_nodes, summary.local_nodes, and summary.local_rescues into ribbon
+  const ribbonHtml = document.getElementById("sg-problem-ribbon").innerHTML;
+  assert.match(ribbonHtml, /<strong[^>]*>9<\/strong> nodes/);
+  assert.match(ribbonHtml, /<strong[^>]*>7<\/strong> proved/);
+  assert.match(ribbonHtml, /<strong[^>]*>3<\/strong> local/);
+  assert.match(ribbonHtml, /<strong[^>]*>2<\/strong> rescues/);
+  assert.match(ribbonHtml, /<strong[^>]*>4<\/strong> contributors/);
+});
+
+test("off-tab loadIndex and deactivate increment request sequences and prevent LtsSolverWeb activation or off-tab loadProblem", async () => {
+  let activeTab = "solver-graph";
+  let resolveIndex = null;
+  let resolveProblem = null;
+  let webActivateCalls = 0;
+  let webDeactivateCalls = 0;
+
+  const mockWeb = {
+    init() {},
+    activate() {
+      webActivateCalls += 1;
+    },
+    deactivate() {
+      webDeactivateCalls += 1;
+    },
+    resetWorkspaceState() {},
+  };
+
+  const sb = makeSolverGraphSandbox({
+    getActiveTab: () => activeTab,
+    solverWeb: mockWeb,
+    apiImpl: async (_method, reqPath) => {
+      if (reqPath.startsWith("/api/solver-graph/index")) {
+        return await new Promise((resolve) => {
+          resolveIndex = resolve;
+        });
+      }
+      if (reqPath.startsWith("/api/solver-graph/problem")) {
+        return await new Promise((resolve) => {
+          resolveProblem = resolve;
+        });
+      }
+      return { status: 200, ok: true, data: { ok: true } };
+    },
+  });
+
+  const indexData = {
+    ok: true,
+    total_problems: 1,
+    categories: [{ key: "oeis", label: "OEIS", count: 1 }],
+    problems: [{ root_id: "oeis-a55", category: "oeis", category_label: "OEIS" }],
+  };
+
+  // 1) Start loadIndex while on solver-graph, then switch tab and call deactivate() before it resolves
+  const pIdx = sb.sg.loadIndex({ silent: false, autoSelect: true });
+  await Promise.resolve();
+  activeTab = "overview";
+  sb.sg.deactivate();
+  assert.equal(webDeactivateCalls, 1);
+
+  resolveIndex({ status: 200, ok: true, data: indexData });
+  const resIdx = await pIdx;
+  assert.equal(resIdx, null, "Stale loadIndex after deactivate() must be ignored");
+  assert.equal(webActivateCalls, 0, "deactivate() must prevent LtsSolverWeb.activate()");
+  assert.equal(
+    sb.apiCalls.some((c) => c.path.startsWith("/api/solver-graph/problem")),
+    false,
+    "deactivate() must prevent off-tab loadProblem()"
+  );
+
+  // 2) Even without deactivate(), loadIndex resolving while off-tab must NOT activate Web View or auto-load Simple View problem
+  sb.sg.setViewMode("simple", { skipAutoLoad: true });
+  const pOffTabSimple = sb.sg.loadIndex({ silent: true, autoSelect: true });
+  await Promise.resolve();
+  resolveIndex({ status: 200, ok: true, data: indexData });
+  await pOffTabSimple;
+  assert.equal(webActivateCalls, 0);
+  assert.equal(
+    sb.apiCalls.some((c) => c.path.startsWith("/api/solver-graph/problem")),
+    false,
+    "Off-tab loadIndex in Simple View must not auto-trigger loadProblem()"
+  );
+
+  // 3) In-flight loadProblem cancelled by deactivate() must not render stale graph or stay loading
+  activeTab = "solver-graph";
+  const pProb = sb.sg.loadProblem("oeis-a55");
+  await Promise.resolve();
+  assert.equal(sb.sg.getState().loading, true);
+  activeTab = "overview";
+  sb.sg.deactivate();
+  assert.equal(sb.sg.getState().loading, false);
+  resolveProblem({
+    status: 200,
+    ok: true,
+    data: {
+      ok: true,
+      root_id: "oeis-a55",
+      problem: { id: "oeis-a55", title: "Stale" },
+      nodes: [{ id: "oeis-a55", parent_id: null, short_label: "oeis-a55", status: "proved_local" }],
+      edges: [],
+    },
+  });
+  const resProb = await pProb;
+  assert.equal(resProb, null);
+  assert.equal(sb.document.getElementById("sg-nodes").querySelectorAll(".sg-node").length, 0);
 });

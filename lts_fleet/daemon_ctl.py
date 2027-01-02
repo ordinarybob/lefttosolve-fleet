@@ -43,7 +43,7 @@ from .config import (
 from .events import log_event, utc_now_iso
 from .resources import (
     _batch_proc_status,
-    boot_id_matches,
+    boot_id_or_win_start_matches,
     hidden_subprocess_kwargs,
     host_boot_id,
     is_protected_pid,
@@ -53,15 +53,29 @@ from .resources import (
     terminate_process_tree,
 )
 
+_ORIG_LOCK_OWNER_IS_ALIVE = lock_owner_is_alive
+
 _MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MiB per daemon log before single-generation rotation
 _MAX_TAIL_BYTES = 8192
 _MAX_RECORD_BYTES = 1024 * 1024
 _CTL_LOCK_NAME = ".ctl.lock"
 _DISPATCH_LOCK_NAME = ".dispatch.lock"
-_UNVERIFIABLE_LOCK_STALE_SEC = 60.0
+_UNVERIFIABLE_LOCK_STALE_SEC = 300.0
+_UNVERIFIABLE_CORE_RECORD_STALE_SEC = 60.0
 _VALID_ONLY = ("all", "refresher", "submitter", "hygiene", "mcp")
 _DETACHED_PROCS: dict[int, subprocess.Popen[bytes]] = {}
 _DETACHED_PROCS_LOCK = threading.Lock()
+
+
+def _owner_status(
+    meta: dict[str, Any],
+    *,
+    _proc_cache: dict[int, tuple[bool, bool, str]] | None = None,
+) -> str:
+    """Return `'alive'`, `'dead'`, or `'unverifiable'`, honoring patched `lock_owner_is_alive`."""
+    if lock_owner_is_alive is not _ORIG_LOCK_OWNER_IS_ALIVE:
+        return "alive" if lock_owner_is_alive(meta) else "dead"
+    return lock_owner_status(meta, _proc_cache=_proc_cache)
 
 
 def _validate_timeout_sec(
@@ -130,15 +144,15 @@ def should_stop_daemon(cfg: FleetConfig, daemon_name: str) -> bool:
     rec_boot = raw_boot.strip() if isinstance(raw_boot, str) else ""
     if raw_boot is not None and raw_boot != "" and not isinstance(raw_boot, str):
         return False
-    if cur_boot:
-        if not rec_boot or not boot_id_matches(rec_boot, cur_boot):
-            return False
-    elif rec_boot:
-        return False
     cur_start = process_start_id(my_pid)
     raw_start = meta.get("proc_start")
     rec_start = raw_start.strip() if isinstance(raw_start, str) else ""
     if raw_start is not None and raw_start != "" and not isinstance(raw_start, str):
+        return False
+    if cur_boot:
+        if not rec_boot or not boot_id_or_win_start_matches(rec_boot, cur_boot, my_pid, rec_start):
+            return False
+    elif rec_boot:
         return False
     if cur_start:
         if not rec_start or cur_start != rec_start:
@@ -262,7 +276,12 @@ def read_live_shared_mcp_endpoint(
     if meta is None:
         return None
     pid = _safe_positive_pid(meta.get("pid"))
-    if pid is None or not lock_owner_is_alive(meta):
+    if pid is None:
+        return None
+    owner_state = _owner_status(meta)
+    if owner_state == "dead":
+        return None
+    if owner_state == "unverifiable" and not probe_health and sys.platform != "win32":
         return None
     host = str(meta.get("host") or "").strip().lower().strip("[]")
     if not host or not is_loopback_host(host):
@@ -410,7 +429,7 @@ def classify_daemon_record_name(
             return ("core", "mcp")
         if mk == "pool":
             return ("pool", "pool")
-        if mk == "overseer":
+        if mk in ("overseer", "harness_overseer"):
             return ("overseer", "overseer")
     return None
 
@@ -469,9 +488,14 @@ def list_managed_daemon_records(
     proc_cache = _proc_cache if _proc_cache is not None else _build_proc_cache([p[4] for p in parsed])
     records: list[dict[str, Any]] = []
     for rec_p, stem, category, kind, meta in parsed:
-        owner_state = lock_owner_status(meta, _proc_cache=proc_cache) if meta is not None else "dead"
+        owner_state = _owner_status(meta, _proc_cache=proc_cache) if meta is not None else "dead"
         is_alive = owner_state == "alive" or (owner_state == "unverifiable" and sys.platform == "win32")
         pid_val = _safe_positive_pid((meta or {}).get("pid"))
+        state_val = (
+            "unverifiable"
+            if owner_state == "unverifiable"
+            else ("running" if is_alive else ("corrupt" if meta is None else "stale"))
+        )
         entry: dict[str, Any] = {
             "name": stem,
             "category": category,
@@ -480,6 +504,7 @@ def list_managed_daemon_records(
             "running": bool(is_alive),
             "stale": bool(owner_state == "dead"),
             "corrupt": bool(meta is None),
+            "state": state_val,
             "pid": pid_val if (is_alive or meta is not None) else None,
             "started_at": str((meta or {}).get("started_at") or ""),
             "log_path": str((meta or {}).get("log_path") or ""),
@@ -506,9 +531,91 @@ def _stop_sentinel_is_stale(cfg: FleetConfig, name: str, cur_boot: str, *, min_a
         return (time.time() - st.st_mtime) > min_age_sec
     pid = _safe_positive_pid(meta.get("pid"))
     rec_boot = str(meta.get("boot_id") or "").strip()
-    if pid is None or (rec_boot and cur_boot and not boot_id_matches(rec_boot, cur_boot)):
+    rec_start = str(meta.get("proc_start") or "").strip()
+    if pid is None or (
+        rec_boot
+        and cur_boot
+        and not boot_id_or_win_start_matches(rec_boot, cur_boot, pid, rec_start)
+    ):
         return True
-    return lock_owner_status(meta) == "dead"
+    return _owner_status(meta) == "dead"
+
+
+def stop_overseer_child_if_live(
+    meta: dict[str, Any] | None,
+    *,
+    timeout_sec: float = 5.0,
+    cur_boot: str | None = None,
+) -> dict[str, Any]:
+    """Stop any live verified child CLI process recorded on an overseer record.
+
+    Returns a structured outcome dict with `ok=True` only when no live child remains
+    (absent, already exited, or terminated after strict identity verification).
+    """
+    if not isinstance(meta, dict):
+        return {"ok": True, "status": "no_child", "child_pid": None, "stopped_child": False}
+    cpid = _safe_positive_pid(meta.get("child_pid"))
+    if cpid is None:
+        return {"ok": True, "status": "no_child", "child_pid": None, "stopped_child": False}
+
+    child_boot = str(meta.get("child_boot_id") or "").strip()
+    child_start = str(meta.get("child_proc_start") or "").strip()
+    boot_now = host_boot_id() if cur_boot is None else cur_boot
+    if child_boot and boot_now and not boot_id_or_win_start_matches(child_boot, boot_now, cpid, child_start):
+        return {"ok": True, "status": "already_stopped", "child_pid": cpid, "stopped_child": False}
+
+    if is_protected_pid(cpid):
+        if cpid > 1 and child_start:
+            cur_start = process_start_id(cpid)
+            if cur_start and cur_start != child_start:
+                return {"ok": True, "status": "already_stopped", "child_pid": cpid, "stopped_child": False}
+        return {
+            "ok": False,
+            "status": "refused_protected_pid",
+            "child_pid": cpid,
+            "stopped_child": False,
+            "error": f"Refused to signal protected overseer child PID {cpid}.",
+        }
+
+    child_meta: dict[str, Any] = {
+        "pid": cpid,
+        "boot_id": child_boot,
+        "proc_start": child_start,
+    }
+    child_state = _owner_status(child_meta)
+    if child_state == "dead":
+        return {"ok": True, "status": "already_stopped", "child_pid": cpid, "stopped_child": False}
+    if child_state == "unverifiable":
+        return {
+            "ok": False,
+            "status": "refused_unverified_identity",
+            "child_pid": cpid,
+            "stopped_child": False,
+            "error": f"Refused to kill overseer child PID {cpid}: process identity is unverifiable.",
+        }
+
+    stop_res = _stop_verified_daemon(child_meta, timeout_sec=timeout_sec)
+    if isinstance(stop_res, dict) and stop_res.get("ok"):
+        st = str(stop_res.get("status") or "stopped")
+        return {
+            "ok": True,
+            "status": st,
+            "child_pid": cpid,
+            "stopped_child": (st == "stopped"),
+        }
+    st = str(stop_res.get("status") or "stop_failed") if isinstance(stop_res, dict) else "stop_failed"
+    err = (
+        str(stop_res.get("error") or "")
+        if isinstance(stop_res, dict)
+        else ""
+    ) or f"Failed to stop overseer child PID {cpid}."
+    return {
+        "ok": False,
+        "status": st,
+        "child_pid": cpid,
+        "stopped_child": False,
+        "error": sanitize_error_for_client(err),
+    }
 
 
 def _cleanup_stale_records_for_scope(
@@ -519,6 +626,8 @@ def _cleanup_stale_records_for_scope(
     min_age: float,
     now: float,
     cur_boot: str,
+    force_unverifiable: bool = False,
+    skipped_unverifiable: list[str] | None = None,
 ) -> list[str]:
     removed: list[str] = []
     for rec_p in sorted(ddir.glob("*.json")):
@@ -541,24 +650,38 @@ def _cleanup_stale_records_for_scope(
             raw_pid = meta.get("pid")
             pid = _safe_positive_pid(raw_pid)
             rec_boot = str(meta.get("boot_id") or "").strip()
-            wrong_boot = bool(rec_boot and cur_boot and not boot_id_matches(rec_boot, cur_boot))
+            rec_start = str(meta.get("proc_start") or "").strip()
+            wrong_boot = bool(
+                pid is not None
+                and rec_boot
+                and cur_boot
+                and not boot_id_or_win_start_matches(rec_boot, cur_boot, pid, rec_start)
+            )
             if wrong_boot or pid is None:
                 stale = True
             elif is_protected_pid(raw_pid):
-                rec_start = str(meta.get("proc_start") or "").strip()
                 if raw_pid > 1 and rec_start:
                     cur_start = process_start_id(raw_pid)
                     stale = bool(cur_start and cur_start != rec_start)
             else:
-                owner_state = lock_owner_status(meta)
+                owner_state = _owner_status(meta)
                 if owner_state == "dead":
                     stale = True
                 elif owner_state == "unverifiable":
-                    # On Windows, ERROR_ACCESS_DENIED after PID reuse should not wedge cleanup forever
-                    # when the record is unreadable and past the stale threshold without a live lock.
-                    stale = (now - st_pre.st_mtime) > _UNVERIFIABLE_LOCK_STALE_SEC and (
-                        _read_external_daemon_lock(cfg, stem, classified[1]) is None
-                    )
+                    if classified[0] in ("pool", "overseer"):
+                        # Pool workers and overseers have no secondary singleton lock and their
+                        # record mtime reflects start time, so never auto-reap on age alone.
+                        if force_unverifiable:
+                            stale = True
+                        elif skipped_unverifiable is not None:
+                            skipped_unverifiable.append(rec_p.name)
+                    else:
+                        if _read_external_daemon_lock(cfg, stem, classified[1]) is not None:
+                            stale = False
+                        elif force_unverifiable or (now - st_pre.st_mtime) > _UNVERIFIABLE_CORE_RECORD_STALE_SEC:
+                            stale = True
+                        elif skipped_unverifiable is not None:
+                            skipped_unverifiable.append(rec_p.name)
 
         if not stale or _is_link_or_parent_link(rec_p, root=cfg.paths.root):
             continue
@@ -568,6 +691,20 @@ def _cleanup_stale_records_for_scope(
             continue
         if (st_post.st_ino, st_post.st_mtime_ns) != (st_pre.st_ino, st_pre.st_mtime_ns):
             continue
+        if classified[1] == "overseer" and meta is not None:
+            child_res = stop_overseer_child_if_live(meta, cur_boot=cur_boot)
+            if not child_res.get("ok"):
+                if skipped_unverifiable is not None and child_res.get("status") == "refused_unverified_identity":
+                    skipped_unverifiable.append(rec_p.name)
+                continue
+            if _is_link_or_parent_link(rec_p, root=cfg.paths.root):
+                continue
+            try:
+                st_post2 = os.lstat(rec_p)
+            except OSError:
+                continue
+            if (st_post2.st_ino, st_post2.st_mtime_ns) != (st_pre.st_ino, st_pre.st_mtime_ns):
+                continue
         try:
             rec_p.unlink(missing_ok=True)
             if _stop_sentinel_is_stale(cfg, stem, cur_boot, min_age_sec=min_age):
@@ -585,6 +722,8 @@ def cleanup_stale_daemon_records(
     include_pools: bool = True,
     include_overseers: bool = True,
     corrupt_min_age_sec: float = 15.0,
+    force_unverifiable: bool = False,
+    skipped_unverifiable: list[str] | None = None,
 ) -> list[str]:
     """Safely remove dead, previous-boot, or aged corrupt daemon records under `claims/daemons/`."""
     ddir = cfg.paths.daemons_dir
@@ -606,6 +745,8 @@ def cleanup_stale_daemon_records(
                         min_age=min_age,
                         now=now,
                         cur_boot=cur_boot,
+                        force_unverifiable=force_unverifiable,
+                        skipped_unverifiable=skipped_unverifiable,
                     )
                 )
         except (TimeoutError, OSError):
@@ -630,6 +771,8 @@ def cleanup_stale_daemon_records(
                                 min_age=min_age,
                                 now=now,
                                 cur_boot=cur_boot,
+                                force_unverifiable=force_unverifiable,
+                                skipped_unverifiable=skipped_unverifiable,
                             )
                         )
             except (TimeoutError, OSError):
@@ -760,13 +903,17 @@ def _read_record(path: Path, *, root: Path | None = None) -> dict[str, Any] | No
 
 
 def _read_external_daemon_lock(cfg: FleetConfig, name: str, kind: str) -> dict[str, Any] | None:
-    """Inspect a foreground CLI daemon singleton lock and return its metadata only if alive."""
+    """Inspect a foreground CLI daemon singleton lock or live shared MCP endpoint."""
     if kind == "refresher":
         lock_path = cfg.paths.heartbeats_dir / "refresher.lock"
     elif kind == "hygiene":
         lock_path = cfg.paths.heartbeats_dir / "hygiene.lock"
-    else:
+    elif kind == "submitter":
         lock_path = cfg.paths.handoff_dir / f"daemon_{name}.lock"
+    elif kind == "mcp":
+        return read_live_shared_mcp_endpoint(cfg, probe_health=True)
+    else:
+        return None
     meta = _read_record(lock_path, root=cfg.paths.root)
     if meta is None:
         return None
@@ -1116,6 +1263,8 @@ def daemon_status(
     entries: list[dict[str, Any]] = []
     running_configured = 0
     running_total = 0
+    unverifiable_count = 0
+    unverifiable_configured = 0
     for name in names:
         spec = spec_by_name.get(name)
         rec_path = spec.record_path if spec else (cfg.paths.daemons_dir / f"{name}.json")
@@ -1126,20 +1275,26 @@ def daemon_status(
         is_configured = (spec is not None) or is_on_demand_mcp
         is_draining_auto_sub = bool(spec is None and kind == "submitter" and cfg.is_submitters_auto)
 
-        owner_state = lock_owner_status(meta, _proc_cache=proc_cache) if meta is not None else "dead"
-        if meta is not None and (
-            owner_state == "alive" or (owner_state == "unverifiable" and sys.platform == "win32")
-        ):
-            running_total += 1
-            if spec is not None:
-                running_configured += 1
+        owner_state = _owner_status(meta, _proc_cache=proc_cache) if meta is not None else "dead"
+        if meta is not None and owner_state in ("alive", "unverifiable"):
+            is_unverifiable = owner_state == "unverifiable"
+            is_running = (owner_state == "alive") or (is_unverifiable and sys.platform == "win32")
+            if is_running:
+                running_total += 1
+                if spec is not None:
+                    running_configured += 1
+            if is_unverifiable:
+                unverifiable_count += 1
+                if spec is not None:
+                    unverifiable_configured += 1
             row_entry: dict[str, Any] = {
                 "name": name,
                 "kind": str(meta.get("kind") or kind),
                 "configured": is_configured,
-                "running": True,
+                "running": is_running,
                 "external": False,
                 "stale": False,
+                "state": "unverifiable" if is_unverifiable else "running",
                 "pid": _safe_positive_pid(meta.get("pid")),
                 "started_at": str(meta.get("started_at") or ""),
                 "log_path": str(meta.get("log_path") or default_log),
@@ -1148,7 +1303,7 @@ def daemon_status(
                 row_entry["on_demand"] = True
             if is_draining_auto_sub:
                 row_entry["draining"] = True
-            if owner_state == "unverifiable":
+            if is_unverifiable:
                 row_entry["unverifiable"] = True
             entries.append(row_entry)
             continue
@@ -1165,6 +1320,7 @@ def daemon_status(
                 "running": True,
                 "external": True,
                 "stale": False,
+                "state": "running",
                 "pid": _safe_positive_pid(ext_meta.get("pid")),
                 "started_at": str(ext_meta.get("started_at") or ""),
                 "log_path": "",
@@ -1188,6 +1344,7 @@ def daemon_status(
                 "running": False,
                 "external": False,
                 "stale": has_corrupt,
+                "state": "corrupt" if has_corrupt else "stopped",
                 "pid": None,
                 "started_at": "",
                 "log_path": str(default_log),
@@ -1204,6 +1361,7 @@ def daemon_status(
             "running": False,
             "external": False,
             "stale": True,
+            "state": "stale",
             "pid": _safe_positive_pid(meta.get("pid")),
             "started_at": str(meta.get("started_at") or ""),
             "log_path": str(meta.get("log_path") or default_log),
@@ -1217,7 +1375,12 @@ def daemon_status(
         "expected_count": len(specs),
         "running_count": running_configured,
         "running_total": running_total,
-        "all_running": running_configured == len(specs) and len(specs) > 0,
+        "unverifiable_count": unverifiable_count,
+        "all_running": (
+            running_configured == len(specs)
+            and len(specs) > 0
+            and unverifiable_configured == 0
+        ),
         "daemons": entries,
     }
 
@@ -1245,9 +1408,14 @@ def extended_daemon_status(cfg: FleetConfig, *, only: str = "all") -> dict[str, 
     pools: list[dict[str, Any]] = []
     overseers: list[dict[str, Any]] = []
     for rec_p, stem, category, kind, meta in parsed_items:
-        owner_state = lock_owner_status(meta, _proc_cache=proc_cache) if meta is not None else "dead"
+        owner_state = _owner_status(meta, _proc_cache=proc_cache) if meta is not None else "dead"
         is_alive = owner_state == "alive" or (owner_state == "unverifiable" and sys.platform == "win32")
         pid_val = _safe_positive_pid((meta or {}).get("pid"))
+        state_val = (
+            "unverifiable"
+            if owner_state == "unverifiable"
+            else ("running" if is_alive else ("corrupt" if meta is None else "stale"))
+        )
         item: dict[str, Any] = {
             "name": stem,
             "category": category,
@@ -1256,6 +1424,7 @@ def extended_daemon_status(cfg: FleetConfig, *, only: str = "all") -> dict[str, 
             "running": bool(is_alive),
             "stale": bool(owner_state == "dead"),
             "corrupt": bool(meta is None),
+            "state": state_val,
             "pid": pid_val if (is_alive or meta is not None) else None,
             "started_at": str((meta or {}).get("started_at") or ""),
             "log_path": str((meta or {}).get("log_path") or ""),
@@ -1358,26 +1527,81 @@ def _up_fleet_unlocked(
             continue
 
         existing = _read_record(spec.record_path, root=cfg.paths.root)
-        if existing is not None and lock_owner_is_alive(existing):
-            results.append(
-                {
-                    "name": spec.name,
-                    "kind": spec.kind,
-                    "status": "already_running",
-                    "action": "already_running",
-                    "external": False,
-                    "ok": True,
-                    "pid": _safe_positive_pid(existing.get("pid")),
-                    "log_path": str(existing.get("log_path") or spec.log_path),
-                }
-            )
-            continue
+        if existing is not None:
+            owner_state = _owner_status(existing)
+            if owner_state == "alive":
+                results.append(
+                    {
+                        "name": spec.name,
+                        "kind": spec.kind,
+                        "status": "already_running",
+                        "action": "already_running",
+                        "external": False,
+                        "ok": True,
+                        "pid": _safe_positive_pid(existing.get("pid")),
+                        "log_path": str(existing.get("log_path") or spec.log_path),
+                    }
+                )
+                continue
+            if owner_state == "unverifiable":
+                existing_pid = _safe_positive_pid(existing.get("pid"))
+                all_ok = False
+                warnings.append(
+                    f"Daemon {spec.name!r} (PID {existing_pid}) record is unverifiable "
+                    "(access denied probing process identity); inspect or run `lts-fleet repair` "
+                    "if the process is no longer running."
+                )
+                results.append(
+                    {
+                        "name": spec.name,
+                        "kind": spec.kind,
+                        "status": "unverifiable",
+                        "action": "unverifiable",
+                        "state": "unverifiable",
+                        "unverifiable": True,
+                        "external": False,
+                        "ok": False,
+                        "pid": existing_pid,
+                        "log_path": str(existing.get("log_path") or spec.log_path),
+                        "error": (
+                            f"PID {existing_pid} identity is unverifiable (access denied); "
+                            "cannot confirm daemon is healthy or safely replace record."
+                        ),
+                    }
+                )
+                continue
 
         ext_meta = _read_external_daemon_lock(cfg, spec.name, spec.kind)
         if ext_meta is not None:
             # Clean any dead/stale managed record without disturbing the live foreground daemon
             if spec.record_path.exists() and not _is_link_or_parent_link(spec.record_path, root=cfg.paths.root):
                 spec.record_path.unlink(missing_ok=True)
+            ext_unverifiable = spec.kind != "mcp" and _owner_status(ext_meta) == "unverifiable"
+            ext_pid = _safe_positive_pid(ext_meta.get("pid"))
+            if ext_unverifiable:
+                all_ok = False
+                warnings.append(
+                    f"External daemon lock for {spec.name!r} (PID {ext_pid}) is unverifiable "
+                    "(access denied probing process identity)."
+                )
+                results.append(
+                    {
+                        "name": spec.name,
+                        "kind": spec.kind,
+                        "status": "unverifiable",
+                        "action": "unverifiable_external",
+                        "state": "unverifiable",
+                        "unverifiable": True,
+                        "external": True,
+                        "ok": False,
+                        "pid": ext_pid,
+                        "log_path": str(spec.log_path),
+                        "error": (
+                            f"External daemon PID {ext_pid} identity is unverifiable (access denied)."
+                        ),
+                    }
+                )
+                continue
             results.append(
                 {
                     "name": spec.name,
@@ -1386,7 +1610,7 @@ def _up_fleet_unlocked(
                     "action": "already_running_external",
                     "external": True,
                     "ok": True,
-                    "pid": _safe_positive_pid(ext_meta.get("pid")),
+                    "pid": ext_pid,
                     "log_path": str(spec.log_path),
                 }
             )
@@ -1731,10 +1955,10 @@ def _pid_identity_verified(pid: int, meta: dict[str, Any] | None) -> bool:
         return False
     rec_boot = str(meta.get("boot_id") or "").strip()
     cur_boot = host_boot_id()
-    if cur_boot and (not rec_boot or not boot_id_matches(rec_boot, cur_boot)):
-        return False
     rec_start = str(meta.get("proc_start") or "").strip()
     if not rec_start:
+        return False
+    if cur_boot and (not rec_boot or not boot_id_or_win_start_matches(rec_boot, cur_boot, pid, rec_start)):
         return False
     cur_start = process_start_id(pid)
     return bool(cur_start and cur_start == rec_start)
@@ -1788,7 +2012,7 @@ def _stop_verified_daemon(
     pid = raw_pid
 
     _reap_if_direct_child(pid, meta)
-    if not lock_owner_is_alive(meta, require_verified_identity=False):
+    if _owner_status(meta) == "dead":
         return {
             "status": "already_stopped",
             "ok": True,
@@ -1947,6 +2171,8 @@ def _prepare_stop_record(
     kind: str,
     rec_path: Path,
     cur_boot: str,
+    *,
+    timeout_sec: float = 5.0,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Classify and reap stale/corrupt daemon records before stopping.
 
@@ -2014,72 +2240,71 @@ def _prepare_stop_record(
     raw_pid = meta.get("pid")
     pid = _safe_positive_pid(raw_pid)
     rec_boot = str(meta.get("boot_id") or "").strip()
-    wrong_boot = bool(rec_boot and cur_boot and not boot_id_matches(rec_boot, cur_boot))
-    if wrong_boot or pid is None:
-        rec_path.unlink(missing_ok=True)
-        _unlink_stop_sentinel(cfg, name)
-        ext_meta = _read_external_daemon_lock(cfg, name, kind)
-        if ext_meta is not None:
-            entry, summary = _external_running_entry(name, kind, ext_meta, reaped_stale=True)
-            return entry, summary, None
-        return (
-            {
-                "name": name,
-                "kind": kind,
-                "status": "already_stopped",
-                "ok": True,
-                "pid": pid,
-                "reaped_stale": True,
-            },
-            None,
-            None,
-        )
+    rec_start = str(meta.get("proc_start") or "").strip()
 
-    if is_protected_pid(raw_pid):
-        rec_start = str(meta.get("proc_start") or "").strip()
-        if raw_pid > 1 and rec_start:
-            cur_start = process_start_id(raw_pid)
-            if cur_start and cur_start != rec_start:
-                rec_path.unlink(missing_ok=True)
-                _unlink_stop_sentinel(cfg, name)
-                ext_meta = _read_external_daemon_lock(cfg, name, kind)
-                if ext_meta is not None:
-                    entry, summary = _external_running_entry(name, kind, ext_meta, reaped_stale=True)
-                    return entry, summary, None
+    def _reap_dead_record() -> tuple[dict[str, Any], dict[str, Any] | None, None]:
+        stopped_child = False
+        child_pid: int | None = None
+        if kind == "overseer":
+            child_res = stop_overseer_child_if_live(meta, timeout_sec=timeout_sec, cur_boot=cur_boot)
+            child_pid = child_res.get("child_pid")
+            stopped_child = bool(child_res.get("stopped_child"))
+            if not child_res.get("ok"):
                 return (
                     {
                         "name": name,
                         "kind": kind,
-                        "status": "already_stopped",
-                        "ok": True,
+                        "status": str(child_res.get("status") or "stop_failed"),
+                        "ok": False,
                         "pid": pid,
-                        "reaped_stale": True,
+                        "child_pid": child_pid,
+                        "reaped_stale": False,
+                        "error": sanitize_error_for_client(
+                            child_res.get("error") or f"Failed to stop overseer child PID {child_pid}."
+                        ),
                     },
                     None,
                     None,
                 )
-        return None, None, meta
-
-    _reap_if_direct_child(raw_pid, meta)
-    if not lock_owner_is_alive(meta):
         rec_path.unlink(missing_ok=True)
         _unlink_stop_sentinel(cfg, name)
         ext_meta = _read_external_daemon_lock(cfg, name, kind)
         if ext_meta is not None:
             entry, summary = _external_running_entry(name, kind, ext_meta, reaped_stale=True)
             return entry, summary, None
-        return (
-            {
-                "name": name,
-                "kind": kind,
-                "status": "already_stopped",
-                "ok": True,
-                "pid": pid,
-                "reaped_stale": True,
-            },
-            None,
-            None,
-        )
+        entry_out: dict[str, Any] = {
+            "name": name,
+            "kind": kind,
+            "status": "stopped" if stopped_child else "already_stopped",
+            "ok": True,
+            "pid": pid,
+            "reaped_stale": not stopped_child,
+        }
+        if stopped_child and child_pid is not None:
+            entry_out["child_pid"] = child_pid
+            entry_out["stopped_child"] = True
+            log_event(cfg, "daemon_ctl", "daemon_stop", touch_hb=False, daemon=name, pid=child_pid)
+        return entry_out, None, None
+
+    wrong_boot = bool(
+        pid is not None
+        and rec_boot
+        and cur_boot
+        and not boot_id_or_win_start_matches(rec_boot, cur_boot, pid, rec_start)
+    )
+    if wrong_boot or pid is None:
+        return _reap_dead_record()
+
+    if is_protected_pid(raw_pid):
+        if raw_pid > 1 and rec_start:
+            cur_start = process_start_id(raw_pid)
+            if cur_start and cur_start != rec_start:
+                return _reap_dead_record()
+        return None, None, meta
+
+    _reap_if_direct_child(raw_pid, meta)
+    if _owner_status(meta) == "dead":
+        return _reap_dead_record()
     return None, None, meta
 
 
@@ -2124,7 +2349,14 @@ def _down_fleet_unlocked(
     cur_boot = host_boot_id()
 
     for idx, (name, kind, rec_path) in enumerate(targets):
-        done_entry, ext_summary, live_meta = _prepare_stop_record(cfg, name, kind, rec_path, cur_boot)
+        done_entry, ext_summary, live_meta = _prepare_stop_record(
+            cfg,
+            name,
+            kind,
+            rec_path,
+            cur_boot,
+            timeout_sec=tsec,
+        )
         if done_entry is not None:
             results[idx] = done_entry
             if not done_entry.get("ok", False):
@@ -2331,13 +2563,16 @@ def stop_named_daemon(
                 }
             rec_path = cfg.paths.daemons_dir / f"{safe_name}.json"
             raw_meta = _read_record(rec_path, root=cfg.paths.root)
-            kind = _daemon_kind(safe_name, raw_meta) or ("pool" if safe_name.startswith("pool_") else "submitter")
+            classified = classify_daemon_record_name(safe_name, raw_meta)
+            kind = classified[1] if classified is not None else "submitter"
+            cur_boot = host_boot_id()
             done_entry, _ext_summary, live_meta = _prepare_stop_record(
                 cfg,
                 safe_name,
                 kind,
                 rec_path,
-                host_boot_id(),
+                cur_boot,
+                timeout_sec=tsec,
             )
             if done_entry is not None:
                 if safe_name == "mcp" and done_entry.get("ok"):
@@ -2364,6 +2599,21 @@ def stop_named_daemon(
                 root=cfg.paths.root,
             )
             if isinstance(stop_res, dict) and stop_res.get("ok"):
+                if kind == "overseer":
+                    latest_meta = _read_record(rec_path, root=cfg.paths.root) or live_meta
+                    child_res = stop_overseer_child_if_live(latest_meta, timeout_sec=tsec, cur_boot=cur_boot)
+                    if not child_res.get("ok"):
+                        return {
+                            "ok": False,
+                            "name": safe_name,
+                            "kind": kind,
+                            "status": str(child_res.get("status") or "stop_failed"),
+                            "pid": pid,
+                            "child_pid": child_res.get("child_pid"),
+                            "error": sanitize_error_for_client(
+                                child_res.get("error") or "Failed to stop overseer child process."
+                            ),
+                        }
                 if not _is_link_or_parent_link(rec_path, root=cfg.paths.root):
                     rec_path.unlink(missing_ok=True)
                 _unlink_stop_sentinel(cfg, safe_name)
@@ -2381,6 +2631,7 @@ def stop_named_daemon(
                 return {
                     "ok": True,
                     "name": safe_name,
+                    "kind": kind,
                     "status": str(stop_res.get("status") or "stopped"),
                     "pid": pid,
                     "reaped_stale": bool(stop_res.get("reaped_stale", False)),
@@ -2393,6 +2644,7 @@ def stop_named_daemon(
             return {
                 "ok": False,
                 "name": safe_name,
+                "kind": kind,
                 "status": str((stop_res or {}).get("status") or "stop_failed") if isinstance(stop_res, dict) else "stop_failed",
                 "pid": pid,
                 "error": sanitize_error_for_client(err_msg),

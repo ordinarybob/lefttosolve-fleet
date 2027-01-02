@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import zlib
+from dataclasses import is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -154,6 +155,7 @@ import sys
 import threading
 import time
 import zlib
+from dataclasses import is_dataclass, replace
 from pathlib import Path
 
 try:
@@ -3991,6 +3993,28 @@ class SSHCompileBackend:
         )
         sys.stderr.flush()
 
+    def _mark_local_fallback(self, res: Any) -> Any:
+        """Preserve local execution identity while recording fallback provenance."""
+        if is_dataclass(res) and not isinstance(res, type):
+            updates: dict[str, Any] = {}
+            if hasattr(res, "backend_name"):
+                updates["backend_name"] = "local"
+            if hasattr(res, "node_id"):
+                updates["node_id"] = "local"
+            if hasattr(res, "fallback_from"):
+                updates["fallback_from"] = self.name
+            return replace(res, **updates) if updates else res
+        try:
+            if hasattr(res, "backend_name"):
+                res.backend_name = "local"
+            if hasattr(res, "node_id"):
+                res.node_id = "local"
+            if hasattr(res, "fallback_from"):
+                res.fallback_from = self.name
+        except Exception:
+            pass
+        return res
+
     def _invoke_remote_bundle(
         self,
         bundle: dict[str, Any],
@@ -4114,7 +4138,7 @@ class SSHCompileBackend:
         if res is None:
             if self.fallback_local and has_functional_local_lake(req.fc_dir):
                 self._emit_fallback_notice("compile", transport_err)
-                return LocalBackend(self.cfg, options=self.options).compile(req)
+                return self._mark_local_fallback(LocalBackend(self.cfg, options=self.options).compile(req))
             return make_compile_result(
                 exit_code=75,
                 elapsed_sec=round(time.monotonic() - t0, 2),
@@ -4339,7 +4363,7 @@ class SSHCompileBackend:
         if res is None:
             if self.fallback_local and has_functional_local_lake(req.fc_dir):
                 self._emit_fallback_notice("verify", transport_err)
-                return LocalBackend(self.cfg, options=self.options).verify(req)
+                return self._mark_local_fallback(LocalBackend(self.cfg, options=self.options).verify(req))
             return VerifyResult(
                 exit_code=75,
                 elapsed_sec=round(time.monotonic() - t0, 2),
@@ -4368,7 +4392,7 @@ class SSHCompileBackend:
                 if res2 is None:
                     if self.fallback_local and has_functional_local_lake(req.fc_dir):
                         self._emit_fallback_notice("verify", f"longtail retry failed: {transport_err2}")
-                        return LocalBackend(self.cfg, options=self.options).verify(req)
+                        return self._mark_local_fallback(LocalBackend(self.cfg, options=self.options).verify(req))
                     return VerifyResult(
                         exit_code=75,
                         elapsed_sec=round(time.monotonic() - t0, 2),

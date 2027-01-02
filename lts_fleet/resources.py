@@ -95,6 +95,7 @@ AGGRESSIVENESS_PROFILES: dict[str, dict[str, Any]] = {
 _COLD_START_RAMP_SEC = 20.0
 _MAX_OWNER_TTL_SEC = 7800.0
 _INTERACTIVE_STARVATION_ESCAPE_SEC = 180.0
+_DEFAULT_RSS_CAPPED_OUTPUT_BYTES = 32 * 1024 * 1024
 _CGROUP_DIR_CACHE_TTL_SEC = 30.0
 _CGROUP_DIR_CACHE_LOCK = threading.Lock()
 _CGROUP_V2_CACHE: tuple[float, list[Path]] | None = None
@@ -670,6 +671,39 @@ def boot_id_matches(rec_boot: str, cur_boot: str, *, win_tolerance_sec: int = 12
     return False
 
 
+def _is_win_boot_pair(rec_boot: str, cur_boot: str) -> bool:
+    return rec_boot.startswith("win-") and cur_boot.startswith("win-")
+
+
+def boot_id_or_win_start_matches(
+    rec_boot: str,
+    cur_boot: str,
+    pid: int,
+    proc_start: str = "",
+) -> bool:
+    """Compare boot IDs with a Windows `proc_start` fallback after wall-clock jumps >120s.
+
+    Returns True when `boot_id_matches(rec_boot, cur_boot)` holds. Otherwise, when both boot
+    IDs are `win-*` strings, `pid` is a positive integer, and non-empty `proc_start` equals
+    `process_start_id(pid)`, returns True.
+    """
+    if boot_id_matches(rec_boot, cur_boot):
+        return True
+    a = str(rec_boot or "").strip()
+    b = str(cur_boot or "").strip()
+    exp_start = str(proc_start or "").strip()
+    if (
+        _is_win_boot_pair(a, b)
+        and exp_start
+        and not isinstance(pid, bool)
+        and isinstance(pid, int)
+        and pid > 0
+    ):
+        cur_start = process_start_id(pid)
+        return bool(cur_start) and cur_start == exp_start
+    return False
+
+
 def _linux_read_pid_stat(pid: int) -> tuple[str, str] | None:
     """Read `(state, starttime)` for `pid` from `/proc/<pid>/stat` in a single open."""
     try:
@@ -933,7 +967,7 @@ def lock_owner_status(
     if rec_boot and cur_boot and not boot_id_matches(rec_boot, cur_boot):
         # On Windows, wall-clock jumps >120s shift GetTickCount64-derived boot_id;
         # still allow exact proc_start verification before declaring the owner dead.
-        if rec_boot.startswith("win-") and cur_boot.startswith("win-") and rec_start:
+        if _is_win_boot_pair(rec_boot, cur_boot) and rec_start:
             win_boot_mismatch = True
         else:
             return "dead"
@@ -988,11 +1022,13 @@ def lock_owner_status(
                 return "dead"
             return "unverifiable"
 
-    if require_verified_identity or win_boot_mismatch:
+    if require_verified_identity:
         if not rec_start:
             return "dead"
         cur_start = process_start_id(pid)
         return "alive" if (cur_start and cur_start == rec_start) else "dead"
+    if win_boot_mismatch:
+        return "alive" if boot_id_or_win_start_matches(rec_boot, cur_boot, pid, rec_start) else "dead"
     if rec_start:
         cur_start = process_start_id(pid)
         if cur_start and cur_start != rec_start:
@@ -1021,8 +1057,9 @@ def lock_owner_is_alive(
         return bool(treat_access_denied_alive)
     if require_verified_identity:
         return False
-    # On Windows, keep legacy treat-alive only when no explicit proc_start was recorded
-    # or caller did not opt out; callers managing daemon records should use lock_owner_status().
+    # On Windows, ERROR_ACCESS_DENIED prevents OpenProcess from reading proc_start,
+    # so "unverifiable" defaults to alive here unless the caller opts out. Callers
+    # managing compile slots or daemon records should call lock_owner_status() directly.
     return sys.platform == "win32"
 
 
@@ -1291,26 +1328,68 @@ def _collect_descendants_from_table(root_pid: int, table: dict[int, tuple[int, i
     return seen
 
 
+def _current_process_pgid() -> int | None:
+    getpgrp_fn = getattr(os, "getpgrp", None)
+    if getpgrp_fn is not None:
+        try:
+            return int(getpgrp_fn())
+        except OSError:
+            pass
+    getpgid_fn = getattr(os, "getpgid", None)
+    if getpgid_fn is not None:
+        try:
+            return int(getpgid_fn(os.getpid()))
+        except OSError:
+            pass
+    return None
+
+
+def _expand_owned_pgids(
+    root_pid: int,
+    pids: list[int],
+    table: dict[int, tuple[int, int, int]],
+) -> list[int]:
+    """Expand only PGIDs whose group leader is in `pids`, excluding caller's PGID unless owned by `root_pid`."""
+    pid_set = set(pids)
+    my_pgid = _current_process_pgid()
+    my_pid = os.getpid()
+    owned_pgids: set[int] = set()
+    for p in pids:
+        info = table.get(p)
+        if info is None:
+            continue
+        g = info[1]
+        if g <= 1 or g not in pid_set:
+            continue
+        leader_info = table.get(g)
+        if leader_info is None or leader_info[1] != g:
+            continue
+        if my_pgid is not None and g == my_pgid and not (root_pid == g and root_pid == my_pid):
+            continue
+        owned_pgids.add(g)
+    if owned_pgids:
+        for pid_i, (_, pgrp_i, _) in table.items():
+            if pgrp_i in owned_pgids and pid_i not in pid_set:
+                pid_set.add(pid_i)
+                pids.append(pid_i)
+    return pids
+
+
 def _linux_tree_info(root_pid: int) -> tuple[list[int], dict[int, int], float]:
-    """Return `(pids, pgid_leaders, total_rss_mb)` for `root_pid`, descendants, and matching PGIDs on Linux."""
+    """Return `(pids, pgid_leaders, total_rss_mb)` for `root_pid`, descendants, and owned PGIDs on Linux."""
     if root_pid <= 0 or not Path("/proc").is_dir():
         return ([root_pid] if root_pid > 0 else []), {}, 0.0
     table = _linux_scan_proc()
     if not table:
         return [root_pid], {}, 0.0
-    pids = _collect_descendants_from_table(root_pid, table)
-    pid_set = set(pids)
-    pgids = {table[p][1] for p in pids if p in table and table[p][1] > 1}
-    if pgids:
-        for pid_i, (_, pgrp_i, _) in table.items():
-            if pgrp_i in pgids and pid_i not in pid_set:
-                pid_set.add(pid_i)
-                pids.append(pid_i)
+    pids = _expand_owned_pgids(root_pid, _collect_descendants_from_table(root_pid, table), table)
     try:
         page_sz = int(os.sysconf("SC_PAGE_SIZE"))
     except Exception:
         page_sz = 4096
     page_kb = page_sz / 1024.0
+    my_pgid = _current_process_pgid()
+    my_pid = os.getpid()
     pgid_leaders: dict[int, int] = {}
     total_kb = 0.0
     for p in pids:
@@ -1320,7 +1399,8 @@ def _linux_tree_info(root_pid: int) -> tuple[list[int], dict[int, int], float]:
         _, pgrp_i, rss_pages = info
         total_kb += rss_pages * page_kb
         if pgrp_i == p and pgrp_i > 1:
-            pgid_leaders[p] = pgrp_i
+            if my_pgid is None or pgrp_i != my_pgid or (root_pid == pgrp_i and root_pid == my_pid):
+                pgid_leaders[p] = pgrp_i
     return pids, pgid_leaders, total_kb / 1024.0
 
 
@@ -1378,7 +1458,7 @@ def _linux_pids_rss_mb(pids: list[int] | set[int], *, use_pss_if_above_mb: float
 
 
 def _linux_tree_rss_mb(root_pid: int, *, use_pss_if_above_mb: float = 0.0) -> float:
-    """Estimate memory (MiB) across `root_pid`, descendants, and matching PGIDs in one `/proc` pass.
+    """Estimate memory (MiB) across `root_pid`, descendants, and owned PGIDs in one `/proc` pass.
 
     Prefers `Pss:` from `/proc/<pid>/smaps_rollup` (avoiding double-counted shared pages) when
     RSS meets `use_pss_if_above_mb`, falling back to RSS from `/proc/<pid>/stat` per PID.
@@ -1388,12 +1468,7 @@ def _linux_tree_rss_mb(root_pid: int, *, use_pss_if_above_mb: float = 0.0) -> fl
     table = _linux_scan_proc()
     if not table:
         return 0.0
-    pids = set(_collect_descendants_from_table(root_pid, table))
-    pgids = {table[p][1] for p in pids if p in table and table[p][1] > 1}
-    if pgids:
-        for pid_i, (_, pgrp_i, _) in table.items():
-            if pgrp_i in pgids:
-                pids.add(pid_i)
+    pids = set(_expand_owned_pgids(root_pid, _collect_descendants_from_table(root_pid, table), table))
     try:
         page_sz = int(os.sysconf("SC_PAGE_SIZE"))
     except Exception:
@@ -1447,20 +1522,15 @@ def _macos_scan_ps() -> dict[int, tuple[int, int, int]]:
 
 
 def _macos_tree_info(root_pid: int) -> tuple[list[int], dict[int, int], float]:
-    """Return `(pids, pgid_leaders, total_rss_mb)` for `root_pid`, descendants, and matching PGIDs on macOS."""
+    """Return `(pids, pgid_leaders, total_rss_mb)` for `root_pid`, descendants, and owned PGIDs on macOS."""
     if root_pid <= 0:
         return [], {}, 0.0
     table = _macos_scan_ps()
     if not table:
         return [root_pid], {}, 0.0
-    pids = _collect_descendants_from_table(root_pid, table)
-    pid_set = set(pids)
-    pgids = {table[p][1] for p in pids if p in table and table[p][1] > 1}
-    if pgids:
-        for pid_i, (_, pgid_i, _) in table.items():
-            if pgid_i in pgids and pid_i not in pid_set:
-                pid_set.add(pid_i)
-                pids.append(pid_i)
+    pids = _expand_owned_pgids(root_pid, _collect_descendants_from_table(root_pid, table), table)
+    my_pgid = _current_process_pgid()
+    my_pid = os.getpid()
     pgid_leaders: dict[int, int] = {}
     total_kb = 0.0
     for p in pids:
@@ -1470,7 +1540,8 @@ def _macos_tree_info(root_pid: int) -> tuple[list[int], dict[int, int], float]:
         _, pgid_i, rss_kb = info
         total_kb += float(rss_kb)
         if pgid_i == p and pgid_i > 1:
-            pgid_leaders[p] = pgid_i
+            if my_pgid is None or pgid_i != my_pgid or (root_pid == pgid_i and root_pid == my_pid):
+                pgid_leaders[p] = pgid_i
     return pids, pgid_leaders, total_kb / 1024.0
 
 
@@ -1746,15 +1817,26 @@ def terminate_process_tree(
         # PID-reuse parent pointers into older unrelated processes (e.g. the GUI server).
         if exp_start:
             cur_now = process_start_id(pid)
-            if not cur_now or cur_now != exp_start:
-                return False
-        live_descendants: list[tuple[int, str]] = list(fallback_pids or ())
-        if not live_descendants:
+            root_verified_alive = bool(cur_now) and cur_now == exp_start
+        else:
+            root_verified_alive = pid_is_alive(pid)
+        live_descendants: list[tuple[int, str]] = []
+        seen_desc: set[tuple[int, str]] = set()
+        for fb_pid, fb_start in (fallback_pids or ()):
+            if fb_pid != pid and fb_start and not is_protected_pid(fb_pid):
+                item = (fb_pid, fb_start)
+                if item not in seen_desc:
+                    seen_desc.add(item)
+                    live_descendants.append(item)
+        if root_verified_alive:
             for dpid in _win_descendant_pids(pid):
                 if dpid != pid and not is_protected_pid(dpid):
                     ds = process_start_id(dpid)
                     if ds:
-                        live_descendants.append((dpid, ds))
+                        item = (dpid, ds)
+                        if item not in seen_desc:
+                            seen_desc.add(item)
+                            live_descendants.append(item)
         killed_any = False
         for dpid, dstart in reversed(live_descendants):
             if dstart and not is_protected_pid(dpid):
@@ -1763,7 +1845,7 @@ def terminate_process_tree(
             cur_now = process_start_id(pid)
             if cur_now and cur_now == exp_start:
                 killed_any = _win_terminate_process(pid, expected_start_id=exp_start) or killed_any
-        elif pid_is_alive(pid):
+        elif root_verified_alive and pid_is_alive(pid):
             killed_any = _win_terminate_process(pid, expected_start_id="") or killed_any
         return bool(killed_any)
 
@@ -1783,6 +1865,20 @@ def terminate_process_tree(
     if not pids:
         return False
 
+    getpgid_fn = getattr(os, "getpgid", None)
+    killpg_fn = getattr(os, "killpg", None)
+    sigterm = signal.SIGTERM
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+
+    my_pgid: int | None = None
+    if getpgid_fn is not None:
+        try:
+            my_pgid = getpgid_fn(os.getpid())
+        except OSError:
+            my_pgid = None
+    if my_pgid is None:
+        my_pgid = _current_process_pgid()
+
     captured: dict[int, str] = {}
     for p in pids:
         if p == pid and exp_start:
@@ -1790,10 +1886,7 @@ def terminate_process_tree(
         else:
             captured[p] = process_start_id(p)
 
-    getpgid_fn = getattr(os, "getpgid", None)
-    killpg_fn = getattr(os, "killpg", None)
-    sigterm = signal.SIGTERM
-    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    has_verified_starts = bool(exp_start) or any(bool(v) for v in captured.values())
 
     def _matches_now(target_pid: int) -> bool:
         cap = captured.get(target_pid, "")
@@ -1802,12 +1895,14 @@ def terminate_process_tree(
         cur_s = process_start_id(target_pid)
         return bool(cur_s) and cur_s == cap
 
-    my_pgid: int | None = None
-    if getpgid_fn is not None:
-        try:
-            my_pgid = getpgid_fn(os.getpid())
-        except OSError:
-            my_pgid = None
+    def _still_alive_same_proc(target_pid: int) -> bool:
+        if not pid_is_alive(target_pid):
+            return False
+        cap = captured.get(target_pid, "")
+        if cap:
+            cur_s = process_start_id(target_pid)
+            return bool(cur_s) and cur_s == cap
+        return not has_verified_starts
 
     target_pgid_leaders: dict[int, int] = {}
     if killpg_fn is not None:
@@ -1833,10 +1928,7 @@ def terminate_process_tree(
             except OSError:
                 pass
     for p in reversed(pids):
-        if captured.get(p):
-            if not _matches_now(p):
-                continue
-        elif exp_start and p == pid:
+        if has_verified_starts and not _matches_now(p):
             continue
         try:
             os.kill(p, sigterm)
@@ -1848,7 +1940,7 @@ def terminate_process_tree(
 
     if grace > 0.0:
         deadline = time.monotonic() + grace
-        while time.monotonic() < deadline and any(pid_is_alive(p) for p in pids):
+        while time.monotonic() < deadline and any(_still_alive_same_proc(p) for p in pids):
             time.sleep(0.05)
 
     if killpg_fn is not None:
@@ -1959,10 +2051,31 @@ def _env_with_git_safe_directory(
     return merged
 
 
+def _cancel_win_stream_io(stream: Any) -> None:
+    """Cancel a blocked synchronous Win32 pipe read so closing a hung reader stream never blocks."""
+    if sys.platform != "win32" or stream is None or getattr(stream, "closed", False):
+        return
+    try:
+        import msvcrt
+        from ctypes import wintypes
+
+        fd = stream.fileno()
+        if not isinstance(fd, int) or fd < 0:
+            return
+        handle = msvcrt.get_osfhandle(fd)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k32.CancelIoEx.restype = wintypes.BOOL
+        k32.CancelIoEx(wintypes.HANDLE(handle), None)
+    except Exception:
+        pass
+
+
 def _drain_pipe_bounded(
     stream: Any,
     chunks: list[bytes],
     max_bytes: int | None,
+    lock: threading.Lock | None = None,
 ) -> None:
     """Read `stream` to EOF without deadlocking, optionally capping stored bytes."""
     kept = 0
@@ -1971,16 +2084,23 @@ def _drain_pipe_bounded(
             data = stream.read(65536)
             if not data:
                 break
+            chunk: bytes | None = None
             if max_bytes is None:
-                chunks.append(data)
+                chunk = data
             elif kept < max_bytes:
                 rem = max_bytes - kept
                 if len(data) <= rem:
-                    chunks.append(data)
+                    chunk = data
                     kept += len(data)
                 else:
-                    chunks.append(data[:rem])
+                    chunk = data[:rem]
                     kept += rem
+            if chunk is not None:
+                if lock is not None:
+                    with lock:
+                        chunks.append(chunk)
+                else:
+                    chunks.append(chunk)
     except (OSError, ValueError):
         pass
     finally:
@@ -2029,11 +2149,63 @@ def run_managed_subprocess(
     wd_thread: threading.Thread | None = None
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    chunks_lock = threading.Lock()
     out_thread: threading.Thread | None = None
     err_thread: threading.Thread | None = None
     rss_state: dict[str, Any] = {"exceeded": False, "rss_mb": 0.0}
     fallback_pids: list[tuple[int, str]] = []
     fb_lock = threading.Lock()
+
+    def _snapshot_outputs() -> tuple[str, str]:
+        with chunks_lock:
+            out_copy = list(out_chunks)
+            err_copy = list(err_chunks)
+        return _decode_stream(b"".join(out_copy)), _decode_stream(b"".join(err_copy))
+
+    def _join_and_close_readers(*, force_close: bool) -> None:
+        if proc is None:
+            return
+        for reader, stream in ((out_thread, proc.stdout), (err_thread, proc.stderr)):
+            if reader is not None:
+                reader.join(timeout=2.0)
+            timed_out_join = reader is not None and reader.is_alive()
+            if stream is not None and (timed_out_join or (force_close and not getattr(stream, "closed", False))):
+                if timed_out_join:
+                    _cancel_win_stream_io(stream)
+                    if reader is not None:
+                        reader.join(timeout=0.5)
+                # Avoid closing a BufferedReader while a reader thread is still blocked in read();
+                # the daemon reader closes the stream in its own finally block once EOF arrives.
+                if reader is None or not reader.is_alive():
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def _teardown_aborted_proc() -> tuple[str, str]:
+        nonlocal job, wd_thread
+        wd_stop.set()
+        if wd_thread is not None:
+            wd_thread.join(timeout=1.5)
+            wd_thread = None
+        if job:
+            _close_win_handle(job)
+            job = None
+        if proc is not None:
+            with fb_lock:
+                fb_copy = list(fallback_pids)
+            terminate_process_tree(proc.pid, expected_start_id=root_start_id, fallback_pids=fb_copy)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            _join_and_close_readers(force_close=True)
+        return _snapshot_outputs()
+
     try:
         proc = subprocess.Popen(final_cmd, **kwargs)
         # Assign Job Object IMMEDIATELY after Popen before any other syscall to narrow spawn race.
@@ -2042,6 +2214,8 @@ def run_managed_subprocess(
         root_start_id = process_start_id(proc.pid)
 
         out_cap = int(max_output_bytes) if (max_output_bytes is not None and int(max_output_bytes) >= 0) else None
+        if max_output_bytes is None and rss_cap_mb > 0:
+            out_cap = _DEFAULT_RSS_CAPPED_OUTPUT_BYTES
         comm_is_patched = getattr(proc.communicate, "__func__", None) is not subprocess.Popen.communicate
         use_communicate = (out_cap is None and rss_cap_mb <= 0) or comm_is_patched
         if use_communicate:
@@ -2086,10 +2260,18 @@ def run_managed_subprocess(
             )
 
         if proc.stdout is not None:
-            out_thread = threading.Thread(target=_drain_pipe_bounded, args=(proc.stdout, out_chunks, out_cap), daemon=True)
+            out_thread = threading.Thread(
+                target=_drain_pipe_bounded,
+                args=(proc.stdout, out_chunks, out_cap, chunks_lock),
+                daemon=True,
+            )
             out_thread.start()
         if proc.stderr is not None:
-            err_thread = threading.Thread(target=_drain_pipe_bounded, args=(proc.stderr, err_chunks, out_cap), daemon=True)
+            err_thread = threading.Thread(
+                target=_drain_pipe_bounded,
+                args=(proc.stderr, err_chunks, out_cap, chunks_lock),
+                daemon=True,
+            )
             err_thread.start()
 
         if rss_cap_mb > 0:
@@ -2178,29 +2360,7 @@ def run_managed_subprocess(
 
         wd_stop.set()
         if rss_exceeded_ev.is_set():
-            # Perform full tree termination synchronously on the main thread so nothing leaks on return.
-            if job:
-                _close_win_handle(job)
-                job = None
-            with fb_lock:
-                fb_copy = list(fallback_pids)
-            terminate_process_tree(proc.pid, expected_start_id=root_start_id, fallback_pids=fb_copy)
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
-            if out_thread is not None:
-                out_thread.join(timeout=2.0)
-            if err_thread is not None:
-                err_thread.join(timeout=2.0)
-            if wd_thread is not None:
-                wd_thread.join(timeout=1.5)
-            out_s = _decode_stream(b"".join(out_chunks))
-            err_s = _decode_stream(b"".join(err_chunks))
+            out_s, err_s = _teardown_aborted_proc()
             note = (
                 f"RSS_CAP_EXCEEDED: {rss_state['rss_mb']:.0f} MiB > {int(rss_cap_mb)} MiB "
                 "— killed to protect host; split or optimize kernel reduction "
@@ -2215,50 +2375,24 @@ def run_managed_subprocess(
                 rss_exceeded=True,
             )
         if timed_out:
-            if wd_thread is not None:
-                wd_thread.join(timeout=1.5)
-            if job:
-                _close_win_handle(job)
-                job = None
-            with fb_lock:
-                fb_copy = list(fallback_pids)
-            terminate_process_tree(proc.pid, expected_start_id=root_start_id, fallback_pids=fb_copy)
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
-            if out_thread is not None:
-                out_thread.join(timeout=2.0)
-            if err_thread is not None:
-                err_thread.join(timeout=2.0)
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+            out_s, err_s = _teardown_aborted_proc()
             return ManagedProcResult(
                 returncode=124,
-                stdout=_decode_stream(b"".join(out_chunks)),
-                stderr=_decode_stream(b"".join(err_chunks)),
+                stdout=out_s,
+                stderr=err_s,
                 timed_out=True,
                 rss_exceeded=False,
             )
 
         if wd_thread is not None:
             wd_thread.join(timeout=1.5)
-        if out_thread is not None:
-            out_thread.join(timeout=2.0)
-        if err_thread is not None:
-            err_thread.join(timeout=2.0)
+            wd_thread = None
+        _join_and_close_readers(force_close=False)
+        out_s, err_s = _snapshot_outputs()
         return ManagedProcResult(
             returncode=int(proc.returncode or 0),
-            stdout=_decode_stream(b"".join(out_chunks)),
-            stderr=_decode_stream(b"".join(err_chunks)),
+            stdout=out_s,
+            stderr=err_s,
             timed_out=False,
             rss_exceeded=False,
         )
@@ -2266,6 +2400,7 @@ def run_managed_subprocess(
         wd_stop.set()
         if wd_thread is not None:
             wd_thread.join(timeout=1.5)
+            wd_thread = None
         if job:
             _close_win_handle(job)
             job = None
@@ -2288,12 +2423,16 @@ def run_managed_subprocess(
                         proc.wait(timeout=5)
                     except Exception:
                         pass
-                for stream in (proc.stdout, proc.stderr):
+                for reader, stream in ((out_thread, proc.stdout), (err_thread, proc.stderr)):
                     if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
+                        if reader is not None and reader.is_alive():
+                            _cancel_win_stream_io(stream)
+                            reader.join(timeout=0.5)
+                        if reader is None or not reader.is_alive():
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
         raise
     finally:
         wd_stop.set()
@@ -2335,6 +2474,20 @@ def _entry_age_sec(
             return mono_age
         return max(0.0, now_wall - ts)
     return mono_age
+
+
+def _unverifiable_lock_age_sec(
+    meta: dict[str, Any],
+    st: os.stat_result | None,
+    now_wall: float,
+    now_mono: float,
+) -> float:
+    """Compute effective age for an unverifiable lock from metadata timestamps and file mtime."""
+    meta_age = _entry_age_sec(meta, now_wall, now_mono, prefer_monotonic=False)
+    mtime_age = max(0.0, now_wall - st.st_mtime) if st is not None else 0.0
+    if meta_age is None:
+        return mtime_age
+    return max(meta_age, mtime_age)
 
 
 def _owner_ttl_sec(meta: dict[str, Any], key: str, local_ttl: float) -> float:
@@ -2413,17 +2566,29 @@ class CompileSlotGate:
         return slot_max_age_sec, ticket_stale_sec, ticket_max_age_sec
 
     def _is_lock_file_stale(self, p: Path, slot_max_age_sec: float) -> bool:
-        """Never reap a verified-live owner lock strictly on wall-clock age."""
-        del slot_max_age_sec
+        """Never reap a verified-live owner lock on wall-clock age; bound unverifiable locks."""
         if is_link_or_junction(p):
             return False
         now = time.time()
+        now_mono = time.monotonic()
+        eff_max_age = _finite_positive_float(slot_max_age_sec, 3600.0)
         try:
             raw_txt = p.read_text(encoding="utf-8", errors="replace")
             meta = json.loads(raw_txt, parse_constant=reject_json_constant)
             if not isinstance(meta, dict):
                 raise ValueError("lock metadata must be a JSON object")
-            return not lock_owner_is_alive(meta)
+            status = lock_owner_status(meta)
+            if status == "alive":
+                return False
+            if status == "unverifiable":
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    return False
+                return _unverifiable_lock_age_sec(meta, st, now, now_mono) >= eff_max_age
+            return True
+        except FileNotFoundError:
+            return False
         except Exception:
             try:
                 return (now - os.lstat(p).st_mtime) > 30.0
@@ -2482,9 +2647,10 @@ class CompileSlotGate:
         proc_cache: dict[int, tuple[bool, bool, str]] | None = None,
         pre_entries: list[tuple[Path, os.stat_result | None, dict[str, Any] | None]] | None = None,
     ) -> list[tuple[Path, dict[str, Any]]]:
-        del slot_max_age_sec
         if not self._slots_dir_is_safe() or not self.slots_dir.is_dir():
             return []
+        eff_max_age = _finite_positive_float(slot_max_age_sec, 3600.0)
+        now_mono = time.monotonic()
         entries = pre_entries if pre_entries is not None else self._read_lock_entries("slot_*.lock")
         if proc_cache is None:
             pids = {_parse_meta_pid(m) for _, _, m in entries if isinstance(m, dict)}
@@ -2494,7 +2660,14 @@ class CompileSlotGate:
             if st is None or is_link_or_junction(p):
                 continue
             if meta is not None:
-                if lock_owner_is_alive(meta, _proc_cache=proc_cache):
+                status = lock_owner_status(meta, _proc_cache=proc_cache)
+                if status == "alive":
+                    is_live = True
+                elif status == "unverifiable":
+                    is_live = _unverifiable_lock_age_sec(meta, st, now, now_mono) < eff_max_age
+                else:
+                    is_live = False
+                if is_live:
                     alive.append((p, meta))
                 elif reap:
                     tok = str(meta.get("token") or "")
@@ -2833,7 +3006,7 @@ class CompileSlotGate:
                 ram_needed = self.budget.ram_reserve_gb + self.budget.admit_floor_gb
                 if eff_avail >= ram_needed + shipping_waiting * self.budget.gb_per_slot:
                     return max(1, max_slots - shipping_waiting)
-            if max_slots == 1 and wait_sec >= _INTERACTIVE_STARVATION_ESCAPE_SEC:
+            if max_slots >= 1 and wait_sec >= _INTERACTIVE_STARVATION_ESCAPE_SEC:
                 return 1
             return 0
         if max_slots < 2:
@@ -2871,8 +3044,8 @@ class CompileSlotGate:
         if had_corrupt:
             return False
         max_slots = int(self.budget.max_concurrent_compiles)
-        # When active_count == 0 (max_slots == 1 or bypass_slot0), interactive callers yield to shipping
-        # unless starvation escape applies (1-slot >= 180s) or ample RAM supports both lanes on >=2 slots.
+        # When active_count == 0, interactive callers yield to shipping unless
+        # starvation escape applies (>= 180s on any slot count) or ample RAM supports both lanes on >=2 slots.
         if self.priority != "shipping" and active_count == 0:
             shipping_waiting = sum(
                 1
@@ -2880,7 +3053,7 @@ class CompileSlotGate:
                 if tp.name != my_name and str(meta.get("priority", "interactive")).lower() == "shipping"
             )
             if shipping_waiting > 0:
-                starvation_escape = max_slots == 1 and wait_sec >= _INTERACTIVE_STARVATION_ESCAPE_SEC
+                starvation_escape = max_slots >= 1 and wait_sec >= _INTERACTIVE_STARVATION_ESCAPE_SEC
                 ram_needed = self.budget.ram_reserve_gb + self.budget.admit_floor_gb
                 multi_slot_ok = (
                     max_slots >= 2
@@ -2907,7 +3080,6 @@ class CompileSlotGate:
             if (
                 self.priority != "shipping"
                 and active_count == 0
-                and max_slots == 1
                 and wait_sec >= _INTERACTIVE_STARVATION_ESCAPE_SEC
                 and t_prio == "shipping"
             ):
@@ -3115,9 +3287,9 @@ class CompileSlotGate:
                     has_ram = (eff_avail >= ram_needed) and commit_ok
                     bypass_slot0 = len(alive) == 0 and not has_ram
                     if has_ram or bypass_slot0:
-                        # Pin deadlock-free RAM-floor bypass strictly to slot_00.lock so only 1 process bypasses;
-                        # shipping callers scan high-to-low so interactive slot_00 stays open when possible.
-                        if bypass_slot0:
+                        # Pin deadlock-free RAM-floor bypass and 1-slot interactive starvation escape
+                        # strictly to slot_00.lock; shipping callers scan high-to-low so slot_00 stays open.
+                        if bypass_slot0 or (len(alive) == 0 and self.priority != "shipping" and allowed_cap == 1):
                             slot_indices = [0]
                         elif self.priority == "shipping":
                             slot_indices = list(reversed(range(max_slots)))
@@ -3447,10 +3619,20 @@ def snapshot_remote_compile_slots(
         pid = _parse_meta_pid(meta)
         started_ep = _finite_positive_float(meta.get("started_epoch"), 0.0)
         if pid > 0:
-            # Never expire a verified-live remote compile solely on wall-clock age.
-            is_live = lock_owner_is_alive(meta)
+            owner_status = lock_owner_status(meta)
+            if owner_status == "alive":
+                # Never expire a verified-live remote compile solely on wall-clock age.
+                is_live = True
+            elif owner_status == "unverifiable":
+                unverif_age = max(
+                    max(0.0, now - started_ep) if started_ep > 0.0 else 0.0,
+                    max(0.0, now - st.st_mtime),
+                )
+                is_live = unverif_age < eff_max_age
+            else:
+                is_live = False
         else:
-            is_live = started_ep > 0.0 and max(0.0, now - started_ep) <= eff_max_age
+            is_live = started_ep > 0.0 and max(0.0, now - started_ep) < eff_max_age
         if not is_live:
             if reap:
                 _unlink_if_unchanged(p, st)

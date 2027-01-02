@@ -32,6 +32,7 @@ from .claims import (
     RC_SKIP_TRANSIENT,
     _release_worker_desk_lease,
     add_fleet_skip,
+    add_fleet_skip_status,
     block_external,
     claim_problem,
     clean_problem_id,
@@ -132,6 +133,7 @@ from .rescue import (
 from .resources import (
     AGGRESSIVENESS_PROFILES,
     CompileSlotGate,
+    boot_id_or_win_start_matches,
     compute_budget,
     host_boot_id,
     lock_owner_is_alive,
@@ -710,7 +712,7 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 print(err_msg, file=sys.stderr)
             return 1
 
-        # Release without adding to skip_targets.jsonl so rescue pools can pick up the target.
+        # Release without adding to skip_targets.jsonl or imposing a cooldown that blocks rescue pickup.
         res = release_problem(
             cfg,
             w,
@@ -719,6 +721,7 @@ def _execute_release(cfg: FleetConfig, args: argparse.Namespace) -> int:
             force=force,
             breaks_at=breaks_at,
             salvage=salvage,
+            cooldown_sec=0.0,
         )
         if args.json:
             _print_json(
@@ -868,6 +871,7 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
                         {
                             "problem": pid,
                             "added": False,
+                            "status": "refused_transient",
                             "refused_transient": True,
                             "matched_pattern": matched_pat,
                             "exit_code": RC_SKIP_TRANSIENT,
@@ -877,76 +881,152 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 else:
                     print(msg, file=sys.stderr)
                 return RC_SKIP_TRANSIENT
-        # Verify symlink and lock ownership BEFORE mutating skip_targets.jsonl.
+        # Verify symlink and lock ownership BEFORE mutating skip_targets.jsonl or attempt_notes.jsonl.
+        force = bool(getattr(args, "force", False))
         norm_w = ""
-        lk_path: Path | None = None
         if args.worker:
             try:
                 norm_w = normalize_worker_id(args.worker, allow_empty=True)
             except ValueError as exc:
                 return _emit_cli_error(args, str(exc), rc=2)
+        try:
+            lk_path = ensure_contained_path(
+                cfg.paths.claims_dir / f"{pid}.lock",
+                cfg.paths.claims_dir,
+                allow_missing=True,
+            )
+        except ValueError as exc:
+            return _emit_cli_error(args, str(exc), rc=2)
+        if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(lk_path):
+            return _emit_cli_error(
+                args,
+                f"Refusing to skip symlink/junction lock: {lk_path}",
+                code="ownership_error",
+                rc=RC_ALREADY_CLAIMED,
+            )
+        if not force and lk_path.is_file():
+            try:
+                lk_st = os.lstat(lk_path)
+                lk_meta = read_lock_meta(lk_path)
+            except FileNotFoundError:
+                lk_st = None
+                lk_meta = {}
+            except (OSError, ValueError) as exc:
+                return _emit_cli_error(
+                    args,
+                    f"LOCK_READ_ERROR: could not read claim lock for {pid}: {exc}",
+                    code="lock_read_error",
+                    rc=RC_ALREADY_CLAIMED,
+                )
+            lk_owner_raw = str(lk_meta.get("solver") or "").strip() if isinstance(lk_meta, dict) else ""
+            try:
+                lk_owner = normalize_worker_id(lk_owner_raw, allow_empty=True) if lk_owner_raw else ""
+            except ValueError:
+                lk_owner = lk_owner_raw
             if norm_w:
-                try:
-                    lk_path = ensure_contained_path(
-                        cfg.paths.claims_dir / f"{pid}.lock",
-                        cfg.paths.claims_dir,
-                        allow_missing=True,
-                    )
-                except ValueError as exc:
-                    return _emit_cli_error(args, str(exc), rc=2)
-                if is_link_or_junction(lk_path):
+                if lk_owner and lk_owner != norm_w:
                     return _emit_cli_error(
                         args,
-                        f"Refusing to skip symlink/junction lock: {lk_path}",
+                        f"OWNERSHIP_ERROR: refusing to skip {pid} owned by worker '{lk_owner}' (caller='{norm_w}').",
                         code="ownership_error",
                         rc=RC_ALREADY_CLAIMED,
                     )
-                if lk_path.is_file():
-                    try:
-                        lk_st = os.lstat(lk_path)
-                        lk_meta = read_lock_meta(lk_path)
-                    except FileNotFoundError:
-                        lk_st = None
-                        lk_meta = {}
-                    except (OSError, ValueError) as exc:
+                if not lk_owner and lk_st is not None and norm_w != "overseer" and (time.time() - lk_st.st_mtime) <= 15.0:
+                    return _emit_cli_error(
+                        args,
+                        f"OWNERSHIP_ERROR: refusing to skip fresh ownerless lock {pid} (caller='{norm_w}').",
+                        code="ownership_error",
+                        rc=RC_ALREADY_CLAIMED,
+                    )
+            else:
+                if lk_owner:
+                    ov_cfg = cfg.data.get("overseer") if isinstance(cfg.data.get("overseer"), dict) else {}
+                    raw_stale_min = ov_cfg.get("claim_stale_minutes", 60.0)
+                    if (
+                        isinstance(raw_stale_min, bool)
+                        or not isinstance(raw_stale_min, (int, float))
+                        or not math.isfinite(float(raw_stale_min))
+                        or float(raw_stale_min) <= 0.0
+                    ):
+                        stale_sec = 3600.0
+                    else:
+                        stale_sec = float(raw_stale_min) * 60.0
+                    lock_active = is_claim_lock_active(cfg, pid, stale_sec=stale_sec) or (
+                        isinstance(lk_meta, dict) and bool(lk_meta.get("pid")) and lock_owner_is_alive(lk_meta)
+                    )
+                    if not lock_active and lk_st is not None and (time.time() - lk_st.st_mtime) < stale_sec:
+                        lock_active = True
+                    if lock_active:
                         return _emit_cli_error(
                             args,
-                            f"LOCK_READ_ERROR: could not read claim lock for {pid}: {exc}",
-                            code="lock_read_error",
-                            rc=RC_ALREADY_CLAIMED,
-                        )
-                    lk_owner_raw = str(lk_meta.get("solver") or "").strip() if isinstance(lk_meta, dict) else ""
-                    try:
-                        lk_owner = normalize_worker_id(lk_owner_raw, allow_empty=True) if lk_owner_raw else ""
-                    except ValueError:
-                        lk_owner = lk_owner_raw
-                    if lk_owner and lk_owner != norm_w:
-                        return _emit_cli_error(
-                            args,
-                            f"OWNERSHIP_ERROR: refusing to skip {pid} owned by worker '{lk_owner}' (caller='{norm_w}').",
+                            f"OWNERSHIP_ERROR: refusing to skip {pid} actively claimed by worker '{lk_owner}' "
+                            "(pass --worker matching the owner or --force to override).",
                             code="ownership_error",
                             rc=RC_ALREADY_CLAIMED,
                         )
-                    if not lk_owner and lk_st is not None and norm_w != "overseer" and (time.time() - lk_st.st_mtime) <= 15.0:
-                        return _emit_cli_error(
-                            args,
-                            f"OWNERSHIP_ERROR: refusing to skip fresh ownerless lock {pid} (caller='{norm_w}').",
-                            code="ownership_error",
-                            rc=RC_ALREADY_CLAIMED,
-                        )
+                elif lk_st is not None and (time.time() - lk_st.st_mtime) <= 15.0:
+                    return _emit_cli_error(
+                        args,
+                        f"OWNERSHIP_ERROR: refusing to skip fresh ownerless lock {pid} "
+                        "(pass --force to override).",
+                        code="ownership_error",
+                        rc=RC_ALREADY_CLAIMED,
+                    )
 
-        added = add_fleet_skip(
+        skip_status = add_fleet_skip_status(
             cfg,
             pid,
             args.worker or "fleet",
             reason,
             allow_transient=allow_transient,
         )
+        if skip_status == "refused_transient":
+            msg = (
+                f"SKIP_REFUSED_TRANSIENT: {pid} reason matched a transient error pattern "
+                "without a concrete mathematical blocker "
+                "(retry after recovery, pass --allow-transient, or supply a concrete mathematical reason)."
+            )
+            if args.json:
+                _print_json(
+                    {
+                        "problem": pid,
+                        "added": False,
+                        "status": "refused_transient",
+                        "refused_transient": True,
+                        "released_lock": False,
+                        "exit_code": RC_SKIP_TRANSIENT,
+                        "message": msg,
+                    }
+                )
+            else:
+                print(msg, file=sys.stderr)
+            return RC_SKIP_TRANSIENT
+        if skip_status not in ("skipped", "unchanged", "routed_attempt_note"):
+            msg = (
+                f"SKIP_FAILED: could not persist skip for {pid} "
+                "(lock contention, symlink, or I/O error); claim lock preserved."
+            )
+            if args.json:
+                _print_json(
+                    {
+                        "ok": False,
+                        "problem": pid,
+                        "added": False,
+                        "status": "failed",
+                        "released_lock": False,
+                        "exit_code": 1,
+                        "message": msg,
+                    }
+                )
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return 1
+
         released_lock = False
         if norm_w:
             try:
-                if lk_path is not None and lk_path.is_file() and not is_link_or_junction(lk_path):
-                    rel_res = release_problem(cfg, norm_w, pid, reason="")
+                if lk_path.is_file() and not is_link_or_junction(lk_path):
+                    rel_res = release_problem(cfg, norm_w, pid, reason="", force=force)
                     released_lock = bool(rel_res.ok)
             except (OSError, ValueError):
                 pass
@@ -954,11 +1034,25 @@ def _cmd_claim(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 _release_worker_desk_lease(cfg, norm_w, pid, reason=reason)
             except Exception:
                 pass
+        added = skip_status == "skipped"
         if args.json:
-            _print_json({"problem": pid, "added": added, "released_lock": released_lock})
+            payload: dict[str, Any] = {
+                "problem": pid,
+                "added": added,
+                "status": skip_status,
+                "released_lock": released_lock,
+            }
+            if skip_status == "routed_attempt_note":
+                payload["routed_to_attempt_note"] = True
+            _print_json(payload)
             return 0
         rel_note = " (released lock & desk lease)" if released_lock else ""
-        print(f"{'SKIPPED' if added else 'SKIP_UNCHANGED'}: {pid}{rel_note}")
+        if skip_status == "skipped":
+            print(f"SKIPPED: {pid}{rel_note}")
+        elif skip_status == "routed_attempt_note":
+            print(f"ROUTED_TO_ATTEMPT_NOTE: {pid} (recorded in attempt_notes.jsonl){rel_note}")
+        else:
+            print(f"SKIP_UNCHANGED: {pid}{rel_note}")
         return 0
 
     if not args.worker:
@@ -2660,7 +2754,13 @@ def _cmd_armada(cfg: FleetConfig, args: argparse.Namespace) -> int:
         # Fail closed when boot_id or proc_start cannot be verified against the live process.
         cur_boot = host_boot_id()
         cur_start = process_start_id(pid)
-        if not rec_boot or not rec_start or not cur_start or (cur_boot and rec_boot != cur_boot) or cur_start != rec_start:
+        if (
+            not rec_boot
+            or not rec_start
+            or not cur_start
+            or (cur_boot and not boot_id_or_win_start_matches(rec_boot, cur_boot, pid, rec_start))
+            or cur_start != rec_start
+        ):
             return _emit_err(
                 f"Refusing to terminate pid={pid}: missing or mismatched boot_id/proc_start identity in {pid_file}.",
                 code="identity_unverified",
@@ -4197,24 +4297,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     # rescue
     p_rsc = sub.add_parser("rescue", help="Inspect, resolve, or prune partial-work rescue bundles in claims/rescue/")
-    p_rsc.add_argument("action", choices=("list", "show", "resolve", "prune"))
-    p_rsc.add_argument("target", nargs="?", default="", help="Optional positional problem ID (shorthand for --problem)")
-    p_rsc.add_argument("--problem", default="", help="Problem ID (required for show/resolve)")
-    p_rsc.add_argument("--status", choices=("solved", "abandoned"), default="solved", help="Resolution status (default: solved)")
-    p_rsc.add_argument("--worker", default="", help="Optional worker ID attributing resolution")
-    p_rsc.add_argument(
+    rsc_sub = p_rsc.add_subparsers(dest="action", required=True)
+
+    p_rsc_ls = rsc_sub.add_parser("list", help="List rescue bundles in claims/rescue/")
+    p_rsc_ls.add_argument("target", nargs="?", default="", help=argparse.SUPPRESS)
+    p_rsc_ls.add_argument("--include-claimed", action="store_true", help="Include claimed bundles in list")
+    p_rsc_ls.add_argument("--include-closed", action="store_true", help="Include solved/abandoned bundles in list")
+    p_rsc_ls.add_argument("--all", action="store_true", help="Include claimed and closed bundles in list")
+    p_rsc_ls.add_argument("--json", action="store_true")
+
+    p_rsc_sh = rsc_sub.add_parser("show", help="Inspect a single rescue bundle")
+    p_rsc_sh.add_argument("target", nargs="?", default="", help="Optional positional problem ID (shorthand for --problem)")
+    p_rsc_sh.add_argument("--problem", default="", help="Problem ID (required for show)")
+    p_rsc_sh.add_argument("--json", action="store_true")
+
+    p_rsc_rs = rsc_sub.add_parser("resolve", help="Resolve a rescue bundle as solved or abandoned")
+    p_rsc_rs.add_argument("target", nargs="?", default="", help="Optional positional problem ID (shorthand for --problem)")
+    p_rsc_rs.add_argument("--problem", default="", help="Problem ID (required for resolve)")
+    p_rsc_rs.add_argument("--status", choices=("solved", "abandoned"), default="solved", help="Resolution status (default: solved)")
+    p_rsc_rs.add_argument("--worker", default="", help="Optional worker ID attributing resolution")
+    p_rsc_rs.add_argument("--force", action="store_true", help="Force resolve across active claims/locks")
+    p_rsc_rs.add_argument("--json", action="store_true")
+
+    p_rsc_pr = rsc_sub.add_parser("prune", help="Prune stale rescue bundles older than --hours")
+    p_rsc_pr.add_argument("target", nargs="?", default="", help=argparse.SUPPRESS)
+    p_rsc_pr.add_argument(
         "--hours",
         type=float,
         default=_DEFAULT_RESCUE_PRUNE_HOURS,
         help=f"Max age in hours for prune (default: {_DEFAULT_RESCUE_PRUNE_HOURS})",
     )
-    p_rsc.add_argument("--dry-run", action="store_true", help="Preview stale rescues that would be pruned without deleting files")
-    p_rsc.add_argument("--defect-only", action="store_true", help="Only prune rescue bundles with a verified objective defect")
-    p_rsc.add_argument("--force", action="store_true", help="Force resolve across active claims/locks or allow prune with --hours < 1.0")
-    p_rsc.add_argument("--include-claimed", action="store_true", help="Include claimed bundles in list")
-    p_rsc.add_argument("--include-closed", action="store_true", help="Include solved/abandoned bundles in list")
-    p_rsc.add_argument("--all", action="store_true", help="Include claimed and closed bundles in list")
-    p_rsc.add_argument("--json", action="store_true")
+    p_rsc_pr.add_argument("--dry-run", action="store_true", help="Preview stale rescues that would be pruned without deleting files")
+    p_rsc_pr.add_argument("--defect-only", action="store_true", help="Only prune rescue bundles with a verified objective defect")
+    p_rsc_pr.add_argument("--force", action="store_true", help="Allow prune with --hours < 1.0")
+    p_rsc_pr.add_argument("--json", action="store_true")
 
     # handoff
     p_ho = sub.add_parser("handoff", help="Instant (<1s) non-blocking handoff to background submitter")

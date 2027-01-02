@@ -2587,24 +2587,28 @@ class FleetOrchestrationTests(unittest.TestCase):
         in_ws_b = str(self.cfg.paths.workers_dir / "solver-b" / "open-math-agents" / "lean")
         outside_ws = str(self.ws / "other_project" / "lean")
         fake_procs = [
-            {"pid": 50001, "ppid": 99999999, "rss_mb": 512.0, "cmdline": f"lean {in_ws_a}"},
-            {"pid": 50002, "ppid": os.getpid(), "rss_mb": 20000.0, "cmdline": f"lean {in_ws_b}"},
-            {"pid": 50003, "ppid": 99999999, "rss_mb": 30000.0, "cmdline": f"lean {outside_ws}"},
-            {"pid": os.getpid(), "ppid": 99999999, "rss_mb": 30000.0, "cmdline": f"python {in_ws_a}"},
+            {"pid": 50001, "ppid": 99999999, "rss_mb": 512.0, "cmdline": f"lean {in_ws_a}", "proc_start": "start-50001"},
+            {"pid": 50002, "ppid": os.getpid(), "rss_mb": 20000.0, "cmdline": f"lean {in_ws_b}", "proc_start": "start-50002"},
+            {"pid": 50004, "ppid": 99999999, "rss_mb": 512.0, "cmdline": f"lean {in_ws_a}"},
+            {"pid": 50003, "ppid": 99999999, "rss_mb": 30000.0, "cmdline": f"lean {outside_ws}", "proc_start": "start-50003"},
+            {"pid": os.getpid(), "ppid": 99999999, "rss_mb": 30000.0, "cmdline": f"python {in_ws_a}", "proc_start": f"start-{os.getpid()}"},
         ]
         with mock.patch("lts_fleet.hygiene._enumerate_processes", return_value=(fake_procs, "")), \
              mock.patch("lts_fleet.hygiene.pid_is_alive", side_effect=lambda p, **kw: p == os.getpid()), \
              mock.patch("lts_fleet.hygiene._terminate_verified_pid", return_value=True) as m_term, \
-             mock.patch("lts_fleet.hygiene.process_start_id", return_value="start-tok"):
+             mock.patch("lts_fleet.hygiene.process_start_id", side_effect=lambda p: f"start-{p}"):
             rep_ro = sweep_worker_orphans(self.cfg, enforce=False)
-            self.assertEqual({f["pid"] for f in rep_ro["flagged"]}, {50001, 50002})
+            self.assertEqual({f["pid"] for f in rep_ro["flagged"]}, {50001, 50002, 50004})
             self.assertEqual(rep_ro["reaped"], [])
             m_term.assert_not_called()
 
             rep_enf = sweep_worker_orphans(self.cfg, enforce=True)
+            self.assertEqual({f["pid"] for f in rep_enf["flagged"]}, {50001, 50002, 50004})
             self.assertEqual({f["pid"] for f in rep_enf["reaped"]}, {50001, 50002})
+            self.assertNotIn(50004, {f["pid"] for f in rep_enf["reaped"]})
             killed_pids = {c.args[0] for c in m_term.call_args_list}
             self.assertEqual(killed_pids, {50001, 50002})
+            self.assertNotIn(50004, killed_pids)
 
         # 3. check_external_blocker_recovery (probe rc=0 + watched file mtime + recheck deadline + dedup)
         dep_file = self.ws / "dep_ready.txt"

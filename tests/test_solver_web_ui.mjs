@@ -381,21 +381,26 @@ class MockElement {
       clientX: ev.clientX ?? 0,
       clientY: ev.clientY ?? 0,
       pointerId: ev.pointerId,
+      pointerType: ev.pointerType,
+      buttons: ev.buttons,
       deltaY: ev.deltaY ?? 0,
       button: ev.button ?? 0,
       bubbles: ev.bubbles !== false,
       defaultPrevented: false,
+      _stopped: false,
       preventDefault() {
         this.defaultPrevented = true;
       },
-      stopPropagation() {},
+      stopPropagation() {
+        this._stopped = true;
+      },
     };
     let cur = this;
     while (cur) {
       event.currentTarget = cur;
       const fns = cur._listeners.get(event.type) || [];
       for (const fn of fns.slice()) fn(event);
-      if (!event.bubbles) break;
+      if (!event.bubbles || event._stopped) break;
       cur = cur.parentElement || (cur === this.ownerDocument?.body ? this.ownerDocument : null);
     }
     return event;
@@ -578,6 +583,10 @@ function makeSandbox({ loadSolverGraph = false, reducedMotion = true, apiImpl = 
       if (!arr) return;
       const idx = arr.indexOf(fn);
       if (idx !== -1) arr.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      const fns = winListeners.get(String(ev.type)) || [];
+      for (const fn of fns.slice()) fn(ev);
     },
   };
 
@@ -1283,4 +1292,125 @@ test("solver_graph shows restart-required banner when solver_web.js failed to lo
   sb.sg.setViewMode("simple", { skipAutoLoad: true });
   assert.equal(statusEl.classList.contains("hidden"), true);
   assert.equal(statusEl.classList.contains("is-error"), false);
+});
+
+test("3D Web View drag >20px avoids #sg-stage pointer capture/pan bleed and clears drag on lostpointercapture, blur, and mouse buttons===0", async () => {
+  const sb = makeSandbox({
+    loadSolverGraph: true,
+    reducedMotion: true,
+    apiImpl(_method, reqPath) {
+      if (reqPath === "/api/solver-graph/web") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          data: {
+            ok: true,
+            level: "categories",
+            catalog_total: 10,
+            total_worked: 1,
+            nodes: [{ key: "oeis", label: "OEIS", total: 10, worked: 1, field_count: 1 }],
+          },
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, data: { ok: true } });
+    },
+  });
+
+  sb.sg.init({
+    api: sb.api,
+    esc: sb.esc,
+    fmtNumber: sb.fmtNumber,
+    fmtSec: sb.fmtSec,
+    harnessLabel: sb.harnessLabel,
+    switchTab() {},
+    getActiveTab: () => "solver-graph",
+    showToast() {},
+  });
+
+  const stage = sb.document.getElementById("sg-stage");
+  const canvas = sb.canvas;
+  const stageCaptures = [];
+  const stageReleases = [];
+  const canvasCaptures = [];
+  const canvasReleases = [];
+  stage.setPointerCapture = (pid) => stageCaptures.push(pid);
+  stage.releasePointerCapture = (pid) => stageReleases.push(pid);
+  canvas.setPointerCapture = (pid) => canvasCaptures.push(pid);
+  canvas.releasePointerCapture = (pid) => canvasReleases.push(pid);
+
+  sb.sw.activate();
+  await flushMicrotasks();
+  sb.flushFrames(4);
+  assert.equal(sb.sg.getState().viewMode, "web");
+  assert.equal(sb.sg.getState().panX, 0);
+  assert.equal(sb.sg.getState().panY, 0);
+
+  // 1) Drag >20px on 3D canvas: #sg-stage must NOT steal pointer capture or pan Simple View
+  canvas.dispatchEvent({ type: "pointerdown", pointerId: 11, pointerType: "mouse", button: 0, buttons: 1, clientX: 200, clientY: 200 });
+  canvas.dispatchEvent({ type: "pointermove", pointerId: 11, pointerType: "mouse", buttons: 1, clientX: 245, clientY: 230 });
+  assert.deepEqual(canvasCaptures, [11]);
+  assert.deepEqual(stageCaptures, [], "#sg-stage must not steal pointer capture during 3D Web View drag");
+  assert.equal(canvas.style.cursor, "grabbing");
+  assert.equal(stage.classList.contains("is-panning"), false);
+  assert.equal(sb.sg.getState().panX, 0);
+  assert.equal(sb.sg.getState().panY, 0);
+
+  // Verify Simple View hasUserTransformed stayed false (switching to Simple View still allows fit)
+  assert.equal(sb.document.getElementById("sg-viewport").getAttribute("transform"), null);
+
+  // 2) lostpointercapture cleanly clears drag state (without trying to release already-lost capture)
+  canvas.dispatchEvent({ type: "lostpointercapture", pointerId: 11 });
+  assert.equal(canvasReleases.length, 0);
+  assert.notEqual(canvas.style.cursor, "grabbing");
+  canvas.dispatchEvent({ type: "pointermove", pointerId: 11, pointerType: "mouse", buttons: 1, clientX: 300, clientY: 290 });
+  assert.notEqual(canvas.style.cursor, "grabbing", "Drag state must remain cleared after lostpointercapture");
+
+  // 3) window blur cleanly clears drag state and releases capture
+  canvas.dispatchEvent({ type: "pointerdown", pointerId: 12, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 150 });
+  canvas.dispatchEvent({ type: "pointermove", pointerId: 12, pointerType: "mouse", buttons: 1, clientX: 195, clientY: 185 });
+  assert.equal(canvas.style.cursor, "grabbing");
+  sb.window.dispatchEvent({ type: "blur" });
+  assert.deepEqual(canvasReleases, [12]);
+  assert.notEqual(canvas.style.cursor, "grabbing");
+  canvas.dispatchEvent({ type: "pointermove", pointerId: 12, pointerType: "mouse", buttons: 1, clientX: 260, clientY: 240 });
+  assert.notEqual(canvas.style.cursor, "grabbing", "Drag state must remain cleared after window blur");
+
+  // 4) mouse pointermove with buttons === 0 cleanly clears drag state and releases capture
+  canvas.dispatchEvent({ type: "pointerdown", pointerId: 13, pointerType: "mouse", button: 0, buttons: 1, clientX: 120, clientY: 120 });
+  canvas.dispatchEvent({ type: "pointermove", pointerId: 13, pointerType: "mouse", buttons: 1, clientX: 165, clientY: 155 });
+  assert.equal(canvas.style.cursor, "grabbing");
+  canvas.dispatchEvent({ type: "pointermove", pointerId: 13, pointerType: "mouse", buttons: 0, clientX: 190, clientY: 170 });
+  assert.deepEqual(canvasReleases, [12, 13]);
+  assert.notEqual(canvas.style.cursor, "grabbing");
+  canvas.dispatchEvent({ type: "pointermove", pointerId: 13, pointerType: "mouse", buttons: 1, clientX: 250, clientY: 210 });
+  assert.notEqual(canvas.style.cursor, "grabbing", "Drag state must remain cleared after mouse buttons===0");
+
+  // 5) Simple View #sg-stage pan drag also clears cleanly on lostpointercapture, window blur, and mouse buttons===0
+  sb.sg.setViewMode("simple", { skipAutoLoad: true });
+  stage.dispatchEvent({ type: "pointerdown", pointerId: 21, pointerType: "mouse", button: 0, buttons: 1, clientX: 100, clientY: 100 });
+  stage.dispatchEvent({ type: "pointermove", pointerId: 21, pointerType: "mouse", buttons: 1, clientX: 140, clientY: 130 });
+  assert.equal(stage.classList.contains("is-panning"), true);
+  assert.equal(sb.sg.getState().panX, 40);
+  stage.dispatchEvent({ type: "lostpointercapture", pointerId: 21 });
+  assert.equal(stage.classList.contains("is-panning"), false);
+  stage.dispatchEvent({ type: "pointermove", pointerId: 21, pointerType: "mouse", buttons: 1, clientX: 220, clientY: 210 });
+  assert.equal(sb.sg.getState().panX, 40, "Simple View pan must stop after lostpointercapture");
+
+  stage.dispatchEvent({ type: "pointerdown", pointerId: 22, pointerType: "mouse", button: 0, buttons: 1, clientX: 100, clientY: 100 });
+  stage.dispatchEvent({ type: "pointermove", pointerId: 22, pointerType: "mouse", buttons: 1, clientX: 130, clientY: 120 });
+  assert.equal(stage.classList.contains("is-panning"), true);
+  sb.window.dispatchEvent({ type: "blur" });
+  assert.equal(stage.classList.contains("is-panning"), false);
+  const panAfterBlur = sb.sg.getState().panX;
+  stage.dispatchEvent({ type: "pointermove", pointerId: 22, pointerType: "mouse", buttons: 1, clientX: 250, clientY: 240 });
+  assert.equal(sb.sg.getState().panX, panAfterBlur, "Simple View pan must stop after window blur");
+
+  stage.dispatchEvent({ type: "pointerdown", pointerId: 23, pointerType: "mouse", button: 0, buttons: 1, clientX: 100, clientY: 100 });
+  stage.dispatchEvent({ type: "pointermove", pointerId: 23, pointerType: "mouse", buttons: 1, clientX: 125, clientY: 115 });
+  assert.equal(stage.classList.contains("is-panning"), true);
+  const panBeforeRelease = sb.sg.getState().panX;
+  stage.dispatchEvent({ type: "pointermove", pointerId: 23, pointerType: "mouse", buttons: 0, clientX: 200, clientY: 180 });
+  assert.equal(stage.classList.contains("is-panning"), false);
+  assert.equal(sb.sg.getState().panX, panBeforeRelease, "Simple View pan must stop when mouse buttons===0");
+  assert.deepEqual(stageReleases, [22, 23]);
 });

@@ -202,19 +202,60 @@ class TestResourceGovernance(unittest.TestCase):
         w = self.cfg.worker_names[0]
         ws_script = str(self.cfg.paths.workers_dir / f"solver-{w}" / "scratch" / "gp" / "pairs.py")
         other_script = r"C:\ws\other\workers\solver-a\scratch\job.py"
+        # Register a live pool daemon record for pool_default_a (PID 48000): the daemon PID
+        # itself must be protected, while its runaway multiprocessing.spawn scratch descendant IS reaped.
+        pool_rec = self.cfg.paths.daemons_dir / f"pool_default_{w}.json"
+        pool_rec.write_text(
+            json.dumps({"kind": "pool", "pool": "default", "worker": w, "pid": 48000, "proc_start": "100000"}),
+            encoding="utf-8",
+        )
         fake_procs = [
-            {"pid": 50001, "ppid": 49999, "name": "python.exe", "cpu_sec": 120.0, "cmdline": 'python.exe -c "from multiprocessing.spawn import spawn_main"'},
-            {"pid": 49999, "ppid": 100, "name": "python.exe", "cpu_sec": 5.0, "cmdline": f"python.exe {ws_script}"},
-            {"pid": 50002, "ppid": 100, "name": "python.exe", "cpu_sec": 200.0, "cmdline": f"python.exe {other_script}"},
-            {"pid": 50003, "ppid": 49999, "name": "python.exe", "cpu_sec": 10.0, "cmdline": 'python.exe -c "from multiprocessing.spawn import spawn_main"'},
+            # Live pool_default_a daemon itself (high CPU + matching scratch path) -> protected
+            {"pid": 48000, "ppid": 100, "name": "python.exe", "cpu_sec": 250.0, "proc_start": "100000", "cmdline": f"python.exe {ws_script}"},
+            # Scratch parent spawned under live pool_default_a daemon
+            {"pid": 49999, "ppid": 48000, "name": "python.exe", "cpu_sec": 5.0, "proc_start": "100100", "cmdline": f"python.exe {ws_script}"},
+            # Runaway multiprocessing.spawn child under 49999 (descendant of live pool_default_a) -> reaped
+            {"pid": 50001, "ppid": 49999, "name": "python.exe", "cpu_sec": 120.0, "proc_start": "100200", "cmdline": 'python.exe -c "from multiprocessing.spawn import spawn_main"'},
+            # Runaway script in another workspace -> ignored
+            {"pid": 50002, "ppid": 100, "name": "python.exe", "cpu_sec": 200.0, "proc_start": "100200", "cmdline": f"python.exe {other_script}"},
+            # Below CPU threshold -> ignored
+            {"pid": 50003, "ppid": 49999, "name": "python.exe", "cpu_sec": 10.0, "proc_start": "100200", "cmdline": 'python.exe -c "from multiprocessing.spawn import spawn_main"'},
+            # Recycled parent case: child proc_start (100050) < parent proc_start (100100) -> NOT reaped
+            {"pid": 50004, "ppid": 49999, "name": "python.exe", "cpu_sec": 120.0, "proc_start": "100050", "cmdline": 'python.exe -c "from multiprocessing.spawn import spawn_main"'},
+            # Missing enumeration-time proc_start on mp child -> NOT reaped
+            {"pid": 50005, "ppid": 49999, "name": "python.exe", "cpu_sec": 120.0, "cmdline": 'python.exe -c "from multiprocessing.spawn import spawn_main"'},
+            # Missing enumeration-time proc_start on direct scratch python -> NOT reaped
+            {"pid": 50006, "ppid": 48000, "name": "python.exe", "cpu_sec": 250.0, "cmdline": f"python.exe {ws_script}"},
+            # Parent missing enumeration-time proc_start -> child ancestry rejected, NOT reaped
+            {"pid": 49998, "ppid": 48000, "name": "python.exe", "cpu_sec": 5.0, "cmdline": f"python.exe {ws_script}"},
+            {"pid": 50007, "ppid": 49998, "name": "python.exe", "cpu_sec": 120.0, "proc_start": "100200", "cmdline": 'python.exe -c "from multiprocessing.spawn import spawn_main"'},
         ]
+        start_ids = {
+            48000: "100000",
+            49999: "100100",
+            49998: "100100",
+            50001: "100200",
+            50002: "100200",
+            50003: "100200",
+            50004: "100050",
+            50005: "100200",
+            50006: "100200",
+            50007: "100200",
+        }
         st: dict = {}
         with mock.patch("lts_fleet.hygiene._list_procs_with_cpu", return_value=fake_procs), \
-             mock.patch("lts_fleet.hygiene.process_start_id", return_value="start-50001"), \
-             mock.patch("lts_fleet.hygiene.terminate_process_tree") as m_term:
+             mock.patch("lts_fleet.hygiene.lock_owner_is_alive", side_effect=lambda meta: int(meta.get("pid") or 0) == 48000), \
+             mock.patch("lts_fleet.hygiene.process_start_id", side_effect=lambda p: start_ids.get(p, "")), \
+             mock.patch("lts_fleet.hygiene.terminate_process_tree", return_value=True) as m_term:
             reaped = _reap_runaway_solver_scratch_procs(self.cfg, max_cpu_sec=60.0, state=st, now=time.time())
-        self.assertEqual([r["pid"] for r in reaped], [50001])
-        m_term.assert_called_once_with(50001, expected_start_id="start-50001", grace_sec=1.0)
+        reaped_pids = [r["pid"] for r in reaped]
+        self.assertEqual(reaped_pids, [50001])
+        self.assertNotIn(48000, reaped_pids)
+        self.assertNotIn(50004, reaped_pids)
+        self.assertNotIn(50005, reaped_pids)
+        self.assertNotIn(50006, reaped_pids)
+        self.assertNotIn(50007, reaped_pids)
+        m_term.assert_called_once_with(50001, expected_start_id="100200", grace_sec=1.0)
 
 
 if __name__ == "__main__":

@@ -635,10 +635,10 @@ function makeSandbox({ harnessMode = true, hash = "", fetchImpl = null, prefillE
     : APP_JS_SOURCE;
   if (extraTestExports.length > 0) {
     const marker = "globalThis.__LTS_TEST_EXPORTS__ = {";
-    const missing = extraTestExports.filter((name) => {
-      const m = srcToRun.slice(srcToRun.indexOf(marker));
-      return !new RegExp(`\\b${name}\\b`).test(m);
-    });
+    const startIdx = srcToRun.indexOf(marker);
+    const endIdx = startIdx >= 0 ? srcToRun.indexOf("};", startIdx) : -1;
+    const block = startIdx >= 0 && endIdx > startIdx ? srcToRun.slice(startIdx, endIdx) : srcToRun.slice(startIdx);
+    const missing = extraTestExports.filter((name) => !new RegExp(`\\b${name}\\b`).test(block));
     if (missing.length > 0) {
       srcToRun = srcToRun.replace(marker, `${marker}\n      ${missing.join(",\n      ")},`);
     }
@@ -1610,22 +1610,37 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
   assert.ok(!tbodyHtml.includes("1 unread"));
   assert.ok(!sb.document.getElementById("ov-overseer-flags").innerHTML.includes("saved partial proofs"));
 
-  // QUEUE_STALE is suppressed while Problem Refresher is live with no error, and shown only when failing
+  // QUEUE_STALE surfaces a warning badge while Problem Refresher is live with no error, and refresh failure when failing
   sb.exports.renderOverview({
     audit: {
       fleet_flags: ["QUEUE_STALE"],
       refresher: { last_error: "" },
-      daemons: [{ name: "refresher", running: true }, { name: "submitter", running: true }, { name: "hygiene", running: true }],
+      daemons: {
+        daemons: [
+          { name: "refresher", running: true },
+          { name: "submitter", running: true },
+          { name: "hygiene", running: true },
+        ],
+      },
       workers: [],
     },
     pools: [],
   });
-  assert.ok(!sb.document.getElementById("ov-overseer-flags").innerHTML.includes("Problem list is out of date"));
+  const staleFlagsHtml = sb.document.getElementById("ov-overseer-flags").innerHTML;
+  assert.ok(staleFlagsHtml.includes("Problem list stale"));
+  assert.ok(staleFlagsHtml.includes("badge-warn"));
+  assert.ok(!staleFlagsHtml.includes("All checks healthy"));
   sb.exports.renderOverview({
     audit: {
       fleet_flags: ["QUEUE_STALE"],
       refresher: { last_error: "timeout" },
-      daemons: [{ name: "refresher", running: true }, { name: "submitter", running: true }, { name: "hygiene", running: true }],
+      daemons: {
+        daemons: [
+          { name: "refresher", running: true },
+          { name: "submitter", running: true },
+          { name: "hygiene", running: true },
+        ],
+      },
       workers: [],
     },
     pools: [],
@@ -1671,15 +1686,44 @@ test("cooldown banner, remote-only resources card, old rerun suppression, and ov
         "STALE_GIT_OR_BATCH_LOCKS",
       ],
       unsystematized_repeats: [{ category: "x", open_nudges: 3 }],
-      daemons: [{ name: "refresher", running: true }, { name: "submitter", running: true }, { name: "hygiene", running: true }],
+      daemons: {
+        daemons: [
+          { name: "refresher", running: true },
+          { name: "submitter", running: true },
+          { name: "hygiene", running: true },
+        ],
+      },
       workers: [],
     },
     pools: [],
   });
   const flagsHtml = sb.document.getElementById("ov-overseer-flags").innerHTML;
-  assert.ok(flagsHtml.includes("All checks healthy"));
+  assert.ok(!flagsHtml.includes("All checks healthy"));
+  assert.ok(flagsHtml.includes("Ownerless claim locks"));
+  assert.ok(flagsHtml.includes("Stale git/batch locks"));
+  assert.ok(flagsHtml.includes("badge-warn"));
   assert.ok(!flagsHtml.includes("recurring issue"));
   assert.ok(!flagsHtml.includes("Low conversion collapse"));
+  sb.exports.renderOverview({
+    audit: {
+      fleet_flags: [
+        "LOW_CONVERSION_COLLAPSE (1/54 = 1.9%)",
+        "THROUGHPUT_ASYMMETRY",
+        "UNSYSTEMATIZED_REPEAT",
+      ],
+      unsystematized_repeats: [{ category: "x", open_nudges: 3 }],
+      daemons: {
+        daemons: [
+          { name: "refresher", running: true },
+          { name: "submitter", running: true },
+          { name: "hygiene", running: true },
+        ],
+      },
+      workers: [],
+    },
+    pools: [],
+  });
+  assert.ok(sb.document.getElementById("ov-overseer-flags").innerHTML.includes("All checks healthy"));
 });
 
 test("openFleetModal, quick-add smart naming, and saveFleetModal handle CLI auto-start and MCP handoff", async () => {
@@ -3325,7 +3369,8 @@ test("boot hydration keeps wide overview layout, hydrates cached overview, and c
   assert.equal(sb.document.body.classList.contains("ov-boot-pending"), false);
   assert.equal(sb.document.getElementById("ov-boot-loader").classList.contains("hidden"), true);
   assert.equal(mainEl.classList.contains("main-wide-overview"), true);
-  assert.equal(sb.document.getElementById("sync-indicator").textContent, "Syncing...");
+  assert.equal(sb.document.getElementById("sync-indicator").textContent, "Cached · Syncing...");
+  assert.equal(sb.document.getElementById("sync-indicator").classList.contains("is-cached"), true);
 
   // Workspace reset clears cached overview and bootInitialized
   sb.exports.resetWorkspaceUiState();
@@ -4846,12 +4891,24 @@ test("Solving Pulse visual window renders 4h SVG bars, radial gauge, harness com
     extraTestExports: ["humanizeFleetFlag", "humanizeWorkerFlag", "renderOverview"],
   });
 
-  // Inactionable & duplicate fleet/worker flags suppressed
+  // Actionable critic/rescue/handoff flags surface warning/error badges while pure internal coaching/noise flags stay suppressed
+  const criticRed = sb.exports.humanizeFleetFlag("CRITIC_VERDICT_RED (pathology=x; weighted_bad=62%)", {});
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(criticRed)),
+    { text: "Blind critic flagged issues", cls: "badge-err", raw: "CRITIC_VERDICT_RED (pathology=x; weighted_bad=62%)" }
+  );
+  const rescueBloat = sb.exports.humanizeFleetFlag("RESCUE_BLOAT (open=149; noise=50%)", {});
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(rescueBloat)),
+    { text: "High open rescue count", cls: "badge-warn", raw: "RESCUE_BLOAT (open=149; noise=50%)" }
+  );
+  const handoffFail = sb.exports.humanizeFleetFlag("HANDOFF_FAILURES (2)", {});
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(handoffFail)),
+    { text: "Handoff failures", cls: "badge-err", raw: "HANDOFF_FAILURES (2)" }
+  );
   for (const suppressed of [
-    "CRITIC_VERDICT_RED (pathology=x; weighted_bad=62%)",
     "CRITIC_VERDICT_YELLOW (pathology=x; weighted_bad=35%)",
-    "RESCUE_BLOAT (open=149; noise=50%)",
-    "HANDOFF_FAILURES (2)",
     "BACKLOG_PRESSURE (pending=25, oldest=12m)",
     "WEDGE_GRIDLOCK_DUE (gridlocked)",
   ]) {
@@ -4973,7 +5030,12 @@ test("Solving Pulse visual window renders 4h SVG bars, radial gauge, harness com
   assert.match(momHtml, /data-pulse-bar="verified-pipeline"/);
   assert.match(momHtml, /100 MB cap/);
   assert.match(momHtml, /1,960 lemmas/);
-  assert.doesNotMatch(sb.document.getElementById("ov-fleet-flags").innerHTML, /Blind critic flagged|Rescue checkpoints|Proof verification failed/);
+  const pulseFlagsHtml = sb.document.getElementById("ov-fleet-flags").innerHTML;
+  assert.match(pulseFlagsHtml, /Blind critic flagged issues/);
+  assert.match(pulseFlagsHtml, /High open rescue count/);
+  assert.match(pulseFlagsHtml, /Handoff failures/);
+  assert.match(pulseFlagsHtml, /badge-err/);
+  assert.match(pulseFlagsHtml, /badge-warn/);
   assert.doesNotMatch(sb.document.getElementById("ov-critic-strip").innerHTML, /Rescue bloat|Due now/);
 
   // Single-harness view switches Efficiency right panel to 4-stage visual funnel
@@ -5506,4 +5568,702 @@ test("Settings preserves backend.nodes on default local saves and clears nodes w
   assert.equal(postedBackends[1].provider, "local");
   assert.deepEqual(postedBackends[1].nodes, []);
   assert.deepEqual(postedBackends[1].options, {});
+});
+
+test("top-level data.hygiene auth_waiting_pools and suppressed_workers (dict and array shapes) drive topbar, banner, and restart exclusion", () => {
+  const prefill = [
+    ["app-version", "span"],
+    ["topbar-workspace", "span"],
+    ["footer-config-path", "span"],
+    ["topbar-status", "span"],
+    ["btn-daemons-toggle", "button"],
+    ["btn-fleet-stop-all", "button"],
+    ["btn-pause-toggle", "button"],
+    ["main-tabbar", "nav"],
+    ["wizard-needed-dot", "span"],
+    ["topbar-speed", "div"],
+    ["ov-live-status-banner", "div"],
+    ["ov-live-status-title", "strong"],
+    ["ov-live-status-detail", "span"],
+    ["btn-banner-clear-cooldown", "button"],
+  ];
+  const sb = makeSandbox({
+    prefillElements: prefill,
+    extraTestExports: ["renderTopbar", "renderOverview"],
+  });
+  sb.document.getElementById("btn-daemons-toggle").dataset = {};
+  sb.document.getElementById("btn-pause-toggle").dataset = {};
+
+  const makePayload = ({ suppressedWorkers, authWaitingPools, extraRunningPool = true }) => ({
+    version: "1.0.0",
+    workspace_root: "/tmp/ws-hyg",
+    has_config: true,
+    initialized: true,
+    hygiene: {
+      running: true,
+      auth_waiting_pools: authWaitingPools,
+      suppressed_workers: suppressedWorkers,
+    },
+    pools: [
+      ...(extraRunningPool
+        ? [
+            {
+              name: "codex",
+              harness: "codex",
+              mode: "cli_dispatch",
+              workers: [
+                { worker: "a", mode: "cli_dispatch", running: true, stale: false },
+                { worker: "b", mode: "cli_dispatch", running: false, stale: true },
+                { worker: "c", mode: "cli_dispatch", running: false, stale: true },
+              ],
+              running_count: 1,
+            },
+          ]
+        : []),
+      {
+        name: "antigravity",
+        harness: "antigravity",
+        mode: "cli_dispatch",
+        workers: [
+          { worker: "y", mode: "cli_dispatch", running: false, stale: true },
+        ],
+        running_count: 0,
+      },
+    ],
+    audit: {
+      daemons: {
+        all_running: true,
+        running_count: 3,
+        expected_count: 3,
+        daemons: [
+          { name: "refresher", running: true },
+          { name: "submitter", running: true },
+          { name: "hygiene", running: true },
+        ],
+      },
+      workers: [],
+    },
+  });
+
+  // 1) Dict/object shape for suppressed_workers: worker b is suppressed -> excluded from restarting N (causes Partial instead of restarting 2), while auth_waiting_pools shows sign-in needed + banner
+  const dictPayload = makePayload({
+    authWaitingPools: { antigravity: { harness: "antigravity", reason: "token_expired" } },
+    suppressedWorkers: { "codex:b": { reason: "crash_loop", count: 5 } },
+  });
+  sb.exports.renderTopbar(dictPayload);
+  sb.exports.renderOverview(dictPayload);
+  const statusEl = sb.document.getElementById("topbar-status");
+  assert.match(statusEl.innerHTML, /Partial/);
+  assert.match(statusEl.innerHTML, /sign-in needed/);
+  assert.equal(statusEl.classList.contains("status-warn"), true);
+  assert.doesNotMatch(statusEl.innerHTML, /restarting 2/);
+  const banner = sb.document.getElementById("ov-live-status-banner");
+  assert.equal(banner.classList.contains("hidden"), false);
+  assert.match(banner.className, /banner-warn/);
+  assert.match(sb.document.getElementById("ov-live-status-title").textContent, /Waiting for Antigravity \(agy\) sign-in/);
+
+  // 2) Array shape for suppressed_workers: suppressing b leaves only c restarting -> still Partial (not Running with restarting 2)
+  const arrPayload = makePayload({
+    authWaitingPools: { antigravity: { harness: "antigravity", reason: "token_expired" } },
+    suppressedWorkers: ["codex:b"],
+  });
+  sb.exports.renderTopbar(arrPayload);
+  assert.match(statusEl.innerHTML, /Partial/);
+  assert.match(statusEl.innerHTML, /sign-in needed/);
+  assert.doesNotMatch(statusEl.innerHTML, /restarting 2/);
+
+  // 3) When no workers are suppressed (empty dict / empty array), both stale codex workers count as restarting 2 and antigravity counts as sign-in needed -> Running (... · restarting 2 · sign-in needed) with status-warn
+  const unsuppressedDict = makePayload({
+    authWaitingPools: { antigravity: { harness: "antigravity", reason: "token_expired" } },
+    suppressedWorkers: { "codex:b": false },
+  });
+  sb.exports.renderTopbar(unsuppressedDict);
+  assert.match(statusEl.innerHTML, /Running/);
+  assert.match(statusEl.innerHTML, /restarting 2/);
+  assert.match(statusEl.innerHTML, /sign-in needed/);
+  assert.equal(statusEl.classList.contains("status-warn"), true);
+
+  // 4) When only antigravity pool exists and is auth-waiting with 0 running solvers, topbar warns with sign-in needed
+  const onlyAuthWait = makePayload({
+    authWaitingPools: { antigravity: { harness: "antigravity", reason: "token_expired" } },
+    suppressedWorkers: [],
+    extraRunningPool: false,
+  });
+  sb.exports.renderTopbar(onlyAuthWait);
+  assert.match(statusEl.innerHTML, /sign-in needed/);
+  assert.equal(statusEl.classList.contains("status-warn"), true);
+});
+
+test("Harness View preserves fleet-wide blockers and never shows green All checks healthy while warnings exist", () => {
+  const sb = makeSandbox({
+    prefillElements: [
+      ["ov-live-content", "div"],
+      ["ov-fleet-flags", "div"],
+      ["harness-view-wrap", "div"],
+      ["btn-harness-view", "button"],
+      ["harness-view-dot", "span"],
+      ["harness-view-label", "span"],
+      ["harness-view-menu", "div"],
+    ],
+    extraTestExports: ["renderOverview", "setOverviewHarnessView"],
+  });
+
+  const baseData = (fleetFlags, workers = []) => ({
+    has_config: true,
+    initialized: true,
+    pools: [
+      { name: "default", harness: "codex", mode: "cli_dispatch", workers: 1, worker_names: ["a"], running_count: 1 },
+      { name: "agy", harness: "antigravity", mode: "cli_dispatch", workers: 1, worker_names: ["y"], running_count: 1 },
+    ],
+    audit: {
+      fleet_flags: fleetFlags,
+      daemons: {
+        all_running: true,
+        running_count: 3,
+        expected_count: 3,
+        daemons: [
+          { name: "refresher", running: true },
+          { name: "submitter", running: true },
+          { name: "hygiene", running: true },
+        ],
+      },
+      workers: workers.length
+        ? workers
+        : [
+            { worker: "a", harness: "codex", pool: "default", state: "WORKING", active_claims: [], flags: ["NO_AUTO_FLAGS"] },
+            { worker: "y", harness: "antigravity", pool: "agy", state: "WORKING", active_claims: [], flags: ["NO_AUTO_FLAGS"] },
+          ],
+    },
+  });
+
+  // Switch to Codex Harness View with fleet-wide blockers
+  const blockerData = baseData([
+    "QUEUE_CORRUPT",
+    "LOCK_COLLISION (oeis-a1)",
+    "REPEATED_SEND_FAILURES (3)",
+    "BACKEND_LOAD_ERROR (boom)",
+    "BACKEND_PLUGIN_UNTRUSTED",
+    "SUBMITTER_OFFLINE_WITH_PENDING",
+    "OFFLINE_SUBMITTER_UNSENT",
+    "STALE_PROCESSING",
+  ]);
+  sb.exports.state.overview = blockerData;
+  sb.exports.setOverviewHarnessView("codex", { persist: false });
+  const blockerHtml = sb.document.getElementById("ov-fleet-flags").innerHTML;
+  assert.match(blockerHtml, /Problem list needs rebuild/);
+  assert.match(blockerHtml, /Duplicate solver claim/);
+  assert.match(blockerHtml, /Repeated upload failures/);
+  assert.match(blockerHtml, /Compute backend error/);
+  assert.match(blockerHtml, /Compute backend plugin untrusted/);
+  assert.match(blockerHtml, /Proof Submitter stopped with proofs waiting/);
+  assert.match(blockerHtml, /Unsent proofs waiting for Proof Submitter/);
+  assert.match(blockerHtml, /Proof check stuck in queue/);
+  assert.doesNotMatch(blockerHtml, /All Codex checks healthy/);
+
+  // Non-blocker fleet warnings (including suppressed warnings) must NOT render green "All Codex checks healthy"
+  for (const warnFlags of [["QUEUE_STALE"], ["CRITIC_VERDICT_RED (x)"], ["CRITIC_VERDICT_YELLOW (x)"], ["BACKLOG_PRESSURE (pending=20)"]]) {
+    const warnData = baseData(warnFlags);
+    sb.exports.state.overview = warnData;
+    sb.exports.renderOverview(warnData);
+    const html = sb.document.getElementById("ov-fleet-flags").innerHTML;
+    assert.doesNotMatch(html, /All Codex checks healthy/, `Must not show green healthy for ${warnFlags.join(",")}`);
+    assert.match(html, /No Codex worker flags/);
+    assert.doesNotMatch(html, /badge-ok/);
+  }
+
+  // All Harnesses view shows "Fleet warnings active" (badge-warn) when only suppressed warnings exist
+  const suppressedOnly = baseData(["BACKLOG_PRESSURE (pending=25)"]);
+  sb.exports.state.overview = suppressedOnly;
+  sb.exports.setOverviewHarnessView("all", { persist: false });
+  const allWarnHtml = sb.document.getElementById("ov-fleet-flags").innerHTML;
+  assert.match(allWarnHtml, /Fleet warnings active/);
+  assert.match(allWarnHtml, /badge-warn/);
+  assert.doesNotMatch(allWarnHtml, /All checks healthy/);
+
+  // Clean state in Harness View renders green "All Codex checks healthy"
+  const cleanData = baseData(["NO_AUTO_FLAGS"]);
+  sb.exports.state.overview = cleanData;
+  sb.exports.setOverviewHarnessView("codex", { persist: false });
+  const cleanHtml = sb.document.getElementById("ov-fleet-flags").innerHTML;
+  assert.match(cleanHtml, /All Codex checks healthy/);
+  assert.match(cleanHtml, /badge-ok/);
+});
+
+test("workspace-scoped GET routes and /api/shutdown send X-LTS-Workspace, loaders guard against silent overwrite, and inbox state stays per-workspace", async () => {
+  const requests = [];
+  let mismatchMode = false;
+  const sb = makeSandbox({
+    authToken: "tok-ws-scope",
+    extraTestExports: [
+      "api",
+      "loadPrompts",
+      "loadWizardData",
+      "loadSettings",
+      "loadViewedInboxIdsForCurrentWorkspace",
+      "markInboxViewed",
+      "getUnviewedInboxCount",
+      "viewedInboxStorageKey",
+    ],
+    fetchImpl: async (url, opts = {}) => {
+      requests.push({
+        method: String(opts.method || "GET").toUpperCase(),
+        url: String(url),
+        headers: Object.assign({}, opts.headers || {}),
+      });
+      if (mismatchMode && (String(url).startsWith("/api/prompts") || String(url).startsWith("/api/doctor") || String(url).startsWith("/api/settings"))) {
+        return jsonResponse(200, {
+          ok: true,
+          workspace_root: "/tmp/ws-other",
+          has_config: true,
+          config_version: "v-other",
+          config: {},
+        });
+      }
+      if (String(url).startsWith("/api/overview")) {
+        return jsonResponse(200, {
+          ok: true,
+          workspace_root: mismatchMode ? "/tmp/ws-other" : "/tmp/ws-alpha",
+          initialized: true,
+          has_config: true,
+          audit: { workers: [], daemons: { daemons: [] } },
+          pools: [],
+        });
+      }
+      return jsonResponse(200, { ok: true, workspace_root: "/tmp/ws-alpha" });
+    },
+  });
+
+  const wsAlpha = "/tmp/ws-alpha";
+  sb.exports.state.workspaceRoot = wsAlpha;
+  const expectedHeader = encodeURIComponent(wsAlpha);
+
+  // 1) All 12 workspace-scoped GET routes send X-LTS-Workspace
+  const scopedGetRoutes = [
+    "/api/prompts",
+    "/api/settings",
+    "/api/doctor",
+    "/api/daemons/log?name=hygiene",
+    "/api/feeds/transcript?id=solver:a",
+    "/api/overseer/inbox?worker=a",
+    "/api/wizard/provision?since=0",
+    "/api/harnesses",
+    "/api/harnesses/models",
+    "/api/backend/health",
+    "/api/pools/status",
+    "/api/dev/health",
+  ];
+  for (const route of scopedGetRoutes) {
+    await sb.exports.api("GET", route);
+    const req = requests[requests.length - 1];
+    assert.equal(req.headers["X-LTS-Workspace"], expectedHeader, `GET ${route} must send X-LTS-Workspace`);
+  }
+
+  // POST /api/shutdown sends X-LTS-Workspace; GET /api/overview does NOT
+  await sb.exports.api("POST", "/api/shutdown", {});
+  assert.equal(requests[requests.length - 1].headers["X-LTS-Workspace"], expectedHeader);
+  await sb.exports.api("GET", "/api/overview?window_minutes=20");
+  assert.equal(requests[requests.length - 1].headers["X-LTS-Workspace"], undefined);
+
+  // 2) loadPrompts, loadWizardData, and loadSettings do NOT silently overwrite state.workspaceRoot without resetting workspace UI
+  mismatchMode = true;
+  for (const [label, loaderFn] of [
+    ["loadPrompts", () => sb.exports.loadPrompts(false)],
+    ["loadWizardData", () => sb.exports.loadWizardData()],
+    ["loadSettings", () => sb.exports.loadSettings(true)],
+  ]) {
+    sb.exports.state.workspaceRoot = wsAlpha;
+    sb.exports.state.activeTab = "overview";
+    sb.exports.state.prompts = { sentinel: "old" };
+    sb.exports.state.doctor = { sentinel: "old" };
+    sb.exports.state.settings = { sentinel: "old" };
+    sb.exports.state.viewedInboxWorkerCounts = { a: 4 };
+    const epochBefore = sb.exports.state.workspaceEpoch;
+    await loaderFn();
+    await flushMicrotasks();
+    assert.ok(
+      sb.exports.state.workspaceEpoch > epochBefore,
+      `${label} must trigger workspace UI reset instead of silently overwriting workspaceRoot`
+    );
+    assert.equal(sb.exports.state.workspaceRoot, "/tmp/ws-other");
+    assert.equal(sb.exports.state.prompts, null, `${label} must not keep stale prompts across mismatch`);
+    assert.equal(sb.exports.state.doctor, null, `${label} must not keep stale doctor across mismatch`);
+    assert.equal(sb.exports.state.settings, null, `${label} must not keep stale settings across mismatch`);
+    assert.deepEqual(JSON.parse(JSON.stringify(sb.exports.state.viewedInboxWorkerCounts)), {});
+  }
+  assert.match(sb.toastTexts().join(" "), /Active workspace changed to \/tmp\/ws-other/);
+
+  // 3) lts_viewed_inbox_ids + state.viewedInboxWorkerCounts stay isolated per workspace
+  sb.exports.state.workspaceRoot = "/tmp/ws-one";
+  sb.exports.loadViewedInboxIdsForCurrentWorkspace();
+  sb.exports.markInboxViewed("a", [{ id: "m-one", acked: false }]);
+  assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1, unread_inbox_ids: ["m-one"] }), 0);
+  assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1 }), 0);
+  const keyOne = sb.exports.viewedInboxStorageKey("/tmp/ws-one");
+  const keyTwo = sb.exports.viewedInboxStorageKey("/tmp/ws-two");
+  assert.notEqual(keyOne, "lts_viewed_inbox_ids");
+  assert.notEqual(keyOne, keyTwo);
+  assert.ok(sb.window.localStorage.getItem(keyOne));
+  assert.equal(sb.window.localStorage.getItem("lts_viewed_inbox_ids"), null);
+
+  // Switch to second workspace -> viewed counts and viewed IDs are isolated
+  sb.exports.resetWorkspaceUiState();
+  sb.exports.state.workspaceRoot = "/tmp/ws-two";
+  sb.exports.loadViewedInboxIdsForCurrentWorkspace();
+  assert.deepEqual(JSON.parse(JSON.stringify(sb.exports.state.viewedInboxWorkerCounts)), {});
+  assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1, unread_inbox_ids: ["m-one"] }), 1);
+  assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1 }), 1);
+
+  sb.exports.markInboxViewed("a", [{ id: "m-two", acked: false }]);
+  assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1, unread_inbox_ids: ["m-two"] }), 0);
+
+  // Switch back to first workspace -> m-one still viewed, m-two unviewed
+  sb.exports.resetWorkspaceUiState();
+  sb.exports.state.workspaceRoot = "/tmp/ws-one";
+  sb.exports.loadViewedInboxIdsForCurrentWorkspace();
+  assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1, unread_inbox_ids: ["m-one"] }), 0);
+  assert.equal(sb.exports.getUnviewedInboxCount({ worker: "a", unread_inbox: 1, unread_inbox_ids: ["m-two"] }), 1);
+});
+
+test("pre-auth localStorage overview cache is never hydrated before auth, clears on session expiry/stop, and preserves Cached Syncing indicator", async () => {
+  const cachedPayload = JSON.stringify({
+    ts: Date.now(),
+    data: {
+      initialized: true,
+      has_config: true,
+      workspace_root: "/tmp/ws-cached",
+      audit: { host: {}, submitter: { handoff: {}, batch: {} }, refresher: {}, workers: [], daemons: { daemons: [] } },
+      pools: [],
+    },
+  });
+
+  // 1) init() with pending bootstrap exchange must NOT hydrate cached overview before auth resolves
+  let resolveExchange = null;
+  const sbPreAuth = makeSandbox({
+    hash: "#bootstrap=nonce-pending",
+    prefillElements: [["ov-banners-bar", "div"]],
+    extraTestExports: ["init"],
+    fetchImpl: async (url) => {
+      if (String(url) === "/api/auth/exchange") {
+        return await new Promise((resolve) => {
+          resolveExchange = resolve;
+        });
+      }
+      return jsonResponse(200, { ok: true, workspace_root: "/tmp/ws-cached", initialized: true });
+    },
+  });
+  sbPreAuth.window.localStorage.setItem("lts_overview_cache_v1", cachedPayload);
+  sbPreAuth.window.sessionStorage.setItem("lts_overview_cache_v1", cachedPayload);
+  sbPreAuth.document.getElementById("ov-live-content").classList.add("hidden");
+
+  const initPending = sbPreAuth.exports.init();
+  await flushMicrotasks();
+  assert.equal(sbPreAuth.exports.state.overview, null, "Must not hydrate cached overview before auth completes");
+  assert.equal(sbPreAuth.document.getElementById("ov-live-content").classList.contains("hidden"), true);
+  // Reject auth exchange -> handleSessionExpired clears BOTH sessionStorage and localStorage
+  resolveExchange(jsonResponse(401, { ok: false, error: "Invalid bootstrap" }));
+  await initPending;
+  assert.equal(sbPreAuth.exports.state.overview, null);
+  assert.equal(sbPreAuth.window.localStorage.getItem("lts_overview_cache_v1"), null);
+  assert.equal(sbPreAuth.window.sessionStorage.getItem("lts_overview_cache_v1"), null);
+
+  // 2) init() with no auth token clears BOTH caches without hydrating
+  const sbNoAuth = makeSandbox({ extraTestExports: ["init"] });
+  sbNoAuth.window.localStorage.setItem("lts_overview_cache_v1", cachedPayload);
+  sbNoAuth.window.sessionStorage.setItem("lts_overview_cache_v1", cachedPayload);
+  await sbNoAuth.exports.init();
+  assert.equal(sbNoAuth.exports.state.overview, null);
+  assert.equal(sbNoAuth.window.localStorage.getItem("lts_overview_cache_v1"), null);
+  assert.equal(sbNoAuth.window.sessionStorage.getItem("lts_overview_cache_v1"), null);
+
+  // 3) tryHydrateCachedOverview keeps "Cached · Syncing..." intact, and handleSessionExpired/applyServerStoppedState clear BOTH storages
+  const sbAuth = makeSandbox({
+    authToken: "tok-cache-ok",
+    prefillElements: [
+      ["ov-banners-bar", "div"],
+      ["btn-quit-gui", "button"],
+      ["btn-refresh-now", "button"],
+    ],
+    extraTestExports: ["handleSessionExpired", "applyServerStoppedState"],
+  });
+  sbAuth.window.localStorage.setItem("lts_overview_cache_v1", cachedPayload);
+  assert.equal(sbAuth.exports.tryHydrateCachedOverview("/tmp/ws-cached"), true);
+  assert.equal(sbAuth.document.getElementById("sync-indicator").textContent, "Cached · Syncing...");
+  assert.equal(sbAuth.document.getElementById("sync-indicator").classList.contains("is-cached"), true);
+  assert.equal(sbAuth.document.getElementById("ov-live-content").getAttribute("data-cached-snapshot"), "true");
+
+  sbAuth.window.localStorage.setItem("lts_overview_cache_v1", cachedPayload);
+  sbAuth.window.sessionStorage.setItem("lts_overview_cache_v1", cachedPayload);
+  sbAuth.exports.handleSessionExpired();
+  assert.equal(sbAuth.window.localStorage.getItem("lts_overview_cache_v1"), null);
+  assert.equal(sbAuth.window.sessionStorage.getItem("lts_overview_cache_v1"), null);
+
+  sbAuth.window.localStorage.setItem("lts_overview_cache_v1", cachedPayload);
+  sbAuth.window.sessionStorage.setItem("lts_overview_cache_v1", cachedPayload);
+  sbAuth.exports.applyServerStoppedState({ broadcast: false, showToast: false });
+  assert.equal(sbAuth.window.localStorage.getItem("lts_overview_cache_v1"), null);
+  assert.equal(sbAuth.window.sessionStorage.getItem("lts_overview_cache_v1"), null);
+});
+
+test("disabled effort dropdowns preserve saved pool, Overseer, and Blind Critic efforts when catalog reports effort_supported false", () => {
+  const prefill = [
+    ["set-handle", "input"],
+    ["set-ov-model-codex", "select"],
+    ["set-ov-effort-codex", "select"],
+    ["set-ov-model-claude", "select"],
+    ["set-ov-effort-claude", "select"],
+    ["set-ov-model-antigravity", "select"],
+    ["set-ov-effort-antigravity", "select"],
+    ["set-critic-model-claude", "select"],
+    ["set-critic-effort-claude", "select"],
+    ["set-critic-model-codex", "select"],
+    ["set-critic-effort-codex", "select"],
+    ["set-critic-model-antigravity", "select"],
+    ["set-critic-effort-antigravity", "select"],
+    ["set-pools-list", "div"],
+  ];
+  const sb = makeSandbox({ prefillElements: prefill });
+  sb.exports.state.harnessModels = {
+    antigravity: {
+      harness: "antigravity",
+      source: "agy-cli:models",
+      effort_supported: false,
+      supported_efforts: [],
+      models: [{ id: "gemini-4-neon", label: "Gemini Neon", efforts: [] }],
+    },
+  };
+
+  const cfgData = {
+    has_config: true,
+    config_version: "ver-eff-keep",
+    config: {
+      schema_version: 2,
+      github_handle: "before-handle",
+      pools: [
+        {
+          name: "agy",
+          harness: "antigravity",
+          model: "gemini-4-neon",
+          effort: "high",
+          workers: 2,
+          tier: "any",
+          on_quota_hit: "cooldown_and_shift",
+          node_affinity: "any",
+        },
+        {
+          name: "gem",
+          harness: "gemini-cli",
+          model: "default",
+          effort: "high",
+          workers: 1,
+          tier: "any",
+          on_quota_hit: "cooldown_and_shift",
+          node_affinity: "any",
+        },
+      ],
+      overseer: {
+        models: { antigravity: "gemini-4-neon" },
+        efforts: { antigravity: "xhigh" },
+        critic_models: { antigravity: "gemini-4-neon" },
+        critic_efforts: { antigravity: "max" },
+      },
+      backend: { provider: "local", fallback_local: true, nodes: [] },
+      tools: {},
+      resources: {},
+      submission: {},
+      discovery: {},
+      hygiene: {},
+    },
+  };
+
+  sb.exports.state.settings = cfgData;
+  sb.exports.populateSettingsForm(cfgData);
+
+  const ovEffEl = sb.document.getElementById("set-ov-effort-antigravity");
+  const criticEffEl = sb.document.getElementById("set-critic-effort-antigravity");
+  assert.equal(ovEffEl.disabled, true);
+  assert.equal(ovEffEl.value, "xhigh");
+  assert.equal(ovEffEl.getAttribute("data-effort-clamped"), null);
+  assert.equal(criticEffEl.disabled, true);
+  assert.equal(criticEffEl.value, "max");
+  assert.equal(criticEffEl.getAttribute("data-effort-clamped"), null);
+
+  // Rendered pool markup keeps the saved effort selected while disabled
+  const poolsBox = sb.document.getElementById("set-pools-list");
+  assert.match(poolsBox.innerHTML, /id="set-pool-0-effort"[^>]*disabled/);
+  assert.match(poolsBox.innerHTML, /<option value="high" selected>/);
+
+  // Populate live DOM pool rows with disabled effort selects (even if browser value fell back to "default")
+  poolsBox.innerHTML = "";
+  addPoolRow(sb.document, poolsBox, 0, {
+    name: "agy",
+    harness: "antigravity",
+    model: "gemini-4-neon",
+    effort: "default",
+    workers: 2,
+    tier: "any",
+    on_quota_hit: "cooldown_and_shift",
+    node_affinity: "any",
+  });
+  addPoolRow(sb.document, poolsBox, 1, {
+    name: "gem",
+    harness: "gemini-cli",
+    model: "default",
+    effort: "high",
+    workers: 1,
+    tier: "any",
+    on_quota_hit: "cooldown_and_shift",
+    node_affinity: "any",
+  });
+  poolsBox.querySelectorAll('[data-pool-key="effort"]').forEach((el) => {
+    el.disabled = true;
+  });
+
+  // Edit an unrelated Settings field and serialize payload
+  sb.document.getElementById("set-handle").value = "after-handle";
+  const payload = sb.exports.readSettingsFormPayload();
+  assert.ok(payload);
+  assert.equal(payload.github_handle, "after-handle");
+  assert.equal(payload.pools[0].effort, "high", "Antigravity pool effort must be preserved");
+  assert.equal(payload.pools[1].effort, "default", "Inherently unsupported harness effort still coerces to default");
+  assert.equal(payload.overseer.efforts.antigravity, "xhigh", "Antigravity Overseer effort must be preserved");
+  assert.equal(payload.overseer.critic_efforts.antigravity, "max", "Antigravity Blind Critic effort must be preserved");
+});
+
+test("cross-workspace provisioning defers concurrent refreshOverview and 409 mismatch until pollProvisionJob switches cleanly", async () => {
+  const prefill = [
+    ["wiz-doc-summary", "span"],
+    ["wiz-step-1", "section"],
+    ["wiz-step-2", "section"],
+    ["wiz-step-3", "section"],
+    ["wiz-step-4", "section"],
+    ["wiz-step-5", "section"],
+  ];
+  const oldWs = "/tmp/ws-old";
+  const newWs = "/tmp/ws-new";
+  let provCallCount = 0;
+
+  const sb = makeSandbox({
+    authToken: "tok-prov-race",
+    prefillElements: prefill,
+    extraTestExports: ["api", "refreshOverview", "loadSettings"],
+    fetchImpl: async (url, opts = {}) => {
+      const u = String(url);
+      const wsHdr = opts.headers && opts.headers["X-LTS-Workspace"] ? decodeURIComponent(opts.headers["X-LTS-Workspace"]) : "";
+      if (u.startsWith("/api/overview")) {
+        return jsonResponse(200, {
+          ok: true,
+          workspace_root: newWs,
+          initialized: true,
+          has_config: true,
+          ts: "2027-01-02T12:00:00Z",
+          audit: { workers: [], daemons: { daemons: [] } },
+          pools: [],
+        });
+      }
+      if (u.startsWith("/api/settings")) {
+        if (wsHdr && wsHdr !== newWs) {
+          return jsonResponse(409, {
+            ok: false,
+            code: "workspace_mismatch",
+            active_workspace: newWs,
+            error: "Active workspace changed in another tab",
+          });
+        }
+        return jsonResponse(200, { ok: true, workspace_root: newWs, has_config: true, config_version: "v-new", config: {} });
+      }
+      if (u.startsWith("/api/wizard/provision")) {
+        provCallCount += 1;
+        if (wsHdr !== newWs) {
+          return jsonResponse(409, {
+            ok: false,
+            code: "workspace_mismatch",
+            active_workspace: newWs,
+            error: "Workspace switched to target",
+          });
+        }
+        return jsonResponse(200, {
+          ok: true,
+          id: "job-cross-1",
+          status: "done",
+          workspace_root: newWs,
+          logs: ["[done] workspace switched"],
+          total_lines: 2,
+          stages: [{ id: "init", label: "Init", status: "done", elapsed_sec: 1.2 }],
+          result: { warnings: [], mcp_registrations: [] },
+        });
+      }
+      if (u.startsWith("/api/doctor") || u.startsWith("/api/prompts") || u.startsWith("/api/harnesses")) {
+        return jsonResponse(200, { ok: true, workspace_root: newWs, has_config: true, harnesses: [] });
+      }
+      return jsonResponse(200, { ok: true, workspace_root: newWs });
+    },
+  });
+
+  // Intercept cross-tab broadcastSync messages written to localStorage
+  const broadcasts = [];
+  const origSetItem = sb.window.localStorage.setItem.bind(sb.window.localStorage);
+  sb.window.localStorage.setItem = (k, v) => {
+    if (String(k).startsWith("lts-fleet-sync-")) {
+      try {
+        broadcasts.push(JSON.parse(String(v)));
+      } catch (_e) {}
+    }
+    return origSetItem(k, v);
+  };
+
+  sb.exports.state.workspaceRoot = oldWs;
+  sb.exports.state.activeTab = "wizard";
+  sb.exports.state.wizardStep = 4;
+  sb.exports.state.provJobId = "job-cross-1";
+  sb.exports.state.provTargetWorkspace = newWs;
+  sb.exports.state.overview = { workspace_root: oldWs, initialized: true };
+  sb.exports.state.viewedInboxWorkerCounts = { a: 2 };
+  sb.document.getElementById("wiz-prov-log").textContent = "Starting setup...";
+  sb.document.getElementById("wiz-prov-log-details").classList.remove("hidden");
+  sb.document.getElementById("wiz-prov-done-banner").classList.add("hidden");
+
+  const epochBefore = sb.exports.state.workspaceEpoch;
+  sb.exports.pollProvisionJob(650);
+  assert.ok(sb.exports.state.provTimer !== null, "pollProvisionJob timer should be armed");
+
+  // 1) Background refreshOverview resolving with provTargetWorkspace must defer instead of resetting or aborting pollProvisionJob
+  const ovRes = await sb.exports.refreshOverview({ silent: true, force: true });
+  assert.equal(ovRes, false);
+  assert.equal(sb.exports.state.workspaceEpoch, epochBefore);
+  assert.equal(sb.exports.state.workspaceRoot, oldWs);
+  assert.equal(sb.exports.state.provJobId, "job-cross-1");
+  assert.equal(sb.exports.state.provTargetWorkspace, newWs);
+  assert.ok(sb.exports.state.provTimer !== null, "provTimer must remain intact after background refreshOverview");
+  assert.equal(sb.toastTexts().length, 0);
+
+  // 2) Concurrent workspace-scoped GET hitting 409 workspace_mismatch for provTargetWorkspace must defer silently without other-tab toast or reset
+  const loadSetRes = await sb.exports.loadSettings(true);
+  assert.equal(loadSetRes, false);
+  assert.equal(sb.exports.state.workspaceEpoch, epochBefore);
+  assert.equal(sb.exports.state.workspaceRoot, oldWs);
+  assert.equal(sb.exports.state.provJobId, "job-cross-1");
+  assert.equal(sb.exports.state.provTargetWorkspace, newWs);
+  assert.ok(sb.exports.state.provTimer !== null, "provTimer must remain intact after concurrent 409");
+  assert.equal(sb.toastTexts().length, 0, "No spurious other-tab toast during active cross-workspace provisioning");
+
+  // 3) Now pollProvisionJob fires: retries with workspaceHeaderOverride, resets workspace UI, preserves Step 4 completion banner, and broadcasts workspace_switch
+  await sb.clock.advance(700);
+  await flushMicrotasks(12);
+
+  assert.equal(provCallCount, 2, "pollProvisionJob should retry once with provTargetWorkspace header after 409");
+  assert.ok(sb.exports.state.workspaceEpoch > epochBefore, "pollProvisionJob must reset workspace UI on target switch");
+  assert.equal(sb.exports.state.workspaceRoot, newWs);
+  assert.equal(sb.exports.state.provJobId, "");
+  assert.equal(sb.exports.state.provTargetWorkspace, "");
+  assert.equal(sb.exports.state.wizardStep, 4);
+  assert.equal(sb.exports.state.wizardProvisionDone, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(sb.exports.state.viewedInboxWorkerCounts)), {});
+  assert.equal(sb.document.getElementById("wiz-prov-done-banner").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("wiz-prov-progress").classList.contains("hidden"), false);
+  assert.match(sb.document.getElementById("wiz-prov-log").textContent, /Starting setup\.\.\./);
+  assert.match(sb.document.getElementById("wiz-prov-log").textContent, /\[done\] workspace switched/);
+  assert.ok(
+    broadcasts.some((m) => m && m.kind === "workspace_switch" && m.workspace_root === newWs),
+    "Expected workspace_switch cross-tab broadcast for target workspace"
+  );
 });

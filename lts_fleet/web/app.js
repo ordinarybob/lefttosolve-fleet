@@ -465,6 +465,7 @@
     currentInboxWorker: "",
     viewedInboxIds: new Set(),
     viewedInboxWorkerCounts: {},
+    _viewedInboxWsKey: "",
     activeModalId: "",
     modalPrevFocus: null,
     workspaceEpoch: 0,
@@ -683,12 +684,8 @@
       if (wantWs && (!cachedWs || cachedWs.toLowerCase() !== wantWs.toLowerCase())) {
         return false;
       }
-      if (cachedWs && !state.workspaceRoot) {
-        state.workspaceRoot = cachedWs;
-      }
       state.overview = parsed.data;
-      renderOverview(parsed.data, { fromCache: true });
-      setText("sync-indicator", "Syncing...");
+      renderOverview(parsed.data, { fromCache: true, cacheTs: Number(parsed.ts || 0) });
       return true;
     } catch (_e) {
       return false;
@@ -699,7 +696,7 @@
     const wasExpired = state.sessionExpired;
     authToken = "";
     safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
-    safeStorageRemove(window.sessionStorage, OVERVIEW_CACHE_KEY);
+    _clearOverviewCache(true);
     state.sessionExpired = true;
     state.disconnected = true;
     clearBootPending();
@@ -799,7 +796,6 @@
     "/api/wizard/provision",
     "/api/wizard/provision/cancel",
     "/api/dev/client-error",
-    "/api/shutdown",
   ]);
 
   const WORKSPACE_SCOPED_GET_ROUTES = new Set([
@@ -812,7 +808,54 @@
     "/api/solver-graph/index",
     "/api/solver-graph/problem",
     "/api/solver-graph/web",
+    "/api/prompts",
+    "/api/settings",
+    "/api/doctor",
+    "/api/daemons/log",
+    "/api/feeds/transcript",
+    "/api/overseer/inbox",
+    "/api/wizard/provision",
+    "/api/harnesses",
+    "/api/harnesses/models",
+    "/api/backend/health",
+    "/api/pools/status",
+    "/api/dev/health",
   ]);
+
+  function sameWorkspaceRoot(a, b) {
+    const sa = String(a || "").trim();
+    const sb = String(b || "").trim();
+    if (!sa || !sb) return false;
+    return sa.toLowerCase() === sb.toLowerCase();
+  }
+
+  function handleUnexpectedWorkspaceMismatch(nextWsRaw) {
+    const nextWs = String(nextWsRaw || "").trim();
+    if (!nextWs) return false;
+    if (!state.workspaceRoot) {
+      state.workspaceRoot = nextWs;
+      loadCollapsedSolverHarnesses();
+      loadViewedInboxIdsForCurrentWorkspace();
+      return false;
+    }
+    if (sameWorkspaceRoot(state.workspaceRoot, nextWs)) {
+      return false;
+    }
+    if (
+      state.provJobId &&
+      state.provTargetWorkspace &&
+      sameWorkspaceRoot(nextWs, state.provTargetWorkspace)
+    ) {
+      return true;
+    }
+    resetWorkspaceUiState();
+    state.workspaceRoot = nextWs;
+    loadCollapsedSolverHarnesses();
+    loadViewedInboxIdsForCurrentWorkspace();
+    toast(`Active workspace changed to ${nextWs}`, "info");
+    refreshAfterConflict("workspace");
+    return true;
+  }
 
   const AUTH_EXEMPT_ROUTES = new Set([
     "/api/auth/exchange",
@@ -836,12 +879,16 @@
     if (needsAuth) {
       headers["X-LTS-Token"] = authToken;
     }
+    const effectiveWsHeader =
+      fetchOpts && fetchOpts.workspaceHeaderOverride
+        ? String(fetchOpts.workspaceHeaderOverride)
+        : state.workspaceRoot;
     const sendWorkspaceHeader =
-      state.workspaceRoot &&
+      effectiveWsHeader &&
       ((upperMethod === "POST" && !WORKSPACE_EXEMPT_POST_ROUTES.has(routePath)) ||
         (upperMethod === "GET" && WORKSPACE_SCOPED_GET_ROUTES.has(routePath)));
     if (sendWorkspaceHeader) {
-      headers["X-LTS-Workspace"] = encodeURIComponent(state.workspaceRoot);
+      headers["X-LTS-Workspace"] = encodeURIComponent(effectiveWsHeader);
     }
 
     const opts = {
@@ -896,14 +943,36 @@
       (data.code === "workspace_mismatch" || data.code === "config_conflict")
     ) {
       if (data.code === "workspace_mismatch") {
+        const nextActiveWs = data.workspace_root || data.active_workspace;
+        const isProvPollTarget = Boolean(
+          fetchOpts &&
+            fetchOpts.provTargetWorkspace &&
+            nextActiveWs &&
+            sameWorkspaceRoot(nextActiveWs, fetchOpts.provTargetWorkspace)
+        );
+        const isActiveProvTarget = Boolean(
+          state.provJobId &&
+            state.provTargetWorkspace &&
+            nextActiveWs &&
+            sameWorkspaceRoot(nextActiveWs, state.provTargetWorkspace)
+        );
+        if (isProvPollTarget || isActiveProvTarget) {
+          const err = new Error(data.error || `Conflict (${data.code})`);
+          err.status = 409;
+          err.code = data.code;
+          err.activeWorkspace = String(nextActiveWs);
+          err.handled = !isProvPollTarget;
+          throw err;
+        }
         toast(
           data.error || "Active workspace changed in another tab — refreshing workspace.",
           "warn"
         );
         resetWorkspaceUiState();
-        const nextActiveWs = data.workspace_root || data.active_workspace;
         if (nextActiveWs) {
           state.workspaceRoot = String(nextActiveWs);
+          loadCollapsedSolverHarnesses();
+          loadViewedInboxIdsForCurrentWorkspace();
         }
         refreshAfterConflict("workspace");
       } else {
@@ -1414,7 +1483,7 @@
     }
     authToken = "";
     safeStorageRemove(window.sessionStorage, SESSION_TOKEN_KEY);
-    safeStorageRemove(window.sessionStorage, OVERVIEW_CACHE_KEY);
+    _clearOverviewCache(true);
     safeStorageRemove(window.localStorage, SYNC_CHANNEL_NAME);
     const qBtn = $("btn-quit-gui");
     if (qBtn) qBtn.disabled = true;
@@ -1451,9 +1520,11 @@
 
     if (msg.kind === "workspace_switch") {
       const nextWs = String(msg.workspace_root || msg.workspaceRoot || "");
-      if (nextWs && nextWs !== state.workspaceRoot) {
+      if (nextWs && !sameWorkspaceRoot(nextWs, state.workspaceRoot)) {
         resetWorkspaceUiState();
         state.workspaceRoot = nextWs;
+        loadCollapsedSolverHarnesses();
+        loadViewedInboxIdsForCurrentWorkspace();
         toast(`Workspace switched in another tab to ${nextWs}`, "info");
         await refreshOverview({ silent: true, force: true });
         if (state.activeTab === "wizard") await loadWizardData();
@@ -2451,8 +2522,21 @@
     state.feedTranscripts.clear();
     state.feedPinnedBottom.clear();
     state.openTxToolKeys.clear();
+    state.currentInboxWorker = "";
+    state.viewedInboxWorkerCounts = {};
+    state.viewedInboxIds = new Set();
+    state._viewedInboxWsKey = "";
+    prevCounters.clear();
     railRenderSigs.overseer = "";
     railRenderSigs.solver = "";
+    toggleHidden("ov-cached-snapshot-banner", true);
+    const liveWrapReset = $("ov-live-content");
+    if (liveWrapReset) {
+      if (liveWrapReset.classList) liveWrapReset.classList.remove("is-cached-snapshot");
+      if (typeof liveWrapReset.removeAttribute === "function") {
+        liveWrapReset.removeAttribute("data-cached-snapshot");
+      }
+    }
     hideHelpPopover();
     if (
       state.activeModalId === "modal-log" ||
@@ -2726,18 +2810,28 @@
       }
 
       const prevWs = state.workspaceRoot;
-      if (data.workspace_root) {
-        state.workspaceRoot = String(data.workspace_root);
-      }
-      if (prevWs && state.workspaceRoot && prevWs !== state.workspaceRoot) {
+      const nextWs = data.workspace_root ? String(data.workspace_root).trim() : "";
+      if (prevWs && nextWs && !sameWorkspaceRoot(prevWs, nextWs)) {
+        if (
+          state.provJobId &&
+          state.provTargetWorkspace &&
+          sameWorkspaceRoot(nextWs, state.provTargetWorkspace)
+        ) {
+          return false;
+        }
         resetWorkspaceUiState();
-        state.workspaceRoot = String(data.workspace_root);
+        state.workspaceRoot = nextWs;
         loadCollapsedSolverHarnesses();
+        loadViewedInboxIdsForCurrentWorkspace();
         toast(`Active workspace changed to ${state.workspaceRoot}`, "info");
         if (state.activeTab === "wizard") loadWizardData();
         else if (state.activeTab === "prompts") loadPrompts(false);
         else if (state.activeTab === "settings") loadSettings(true);
         else if (state.activeTab === "armada") refreshArmadaTab();
+      } else if (!prevWs && nextWs) {
+        state.workspaceRoot = nextWs;
+        loadCollapsedSolverHarnesses();
+        loadViewedInboxIdsForCurrentWorkspace();
       }
 
       const wasDisconnected = state.disconnected;
@@ -2852,14 +2946,40 @@
     const hygieneRunning =
       Boolean(d.all_running) ||
       daemonsList.some((x) => x && x.name === "hygiene" && Boolean(x.running));
-    const authWaitingPools =
-      audit.hygiene && audit.hygiene.auth_waiting_pools && typeof audit.hygiene.auth_waiting_pools === "object"
-        ? audit.hygiene.auth_waiting_pools
-        : {};
+    const dataHyg = data.hygiene && typeof data.hygiene === "object" ? data.hygiene : null;
+    const auditHyg = audit.hygiene && typeof audit.hygiene === "object" ? audit.hygiene : null;
+    const rawAuthWaitingPools =
+      dataHyg &&
+      dataHyg.auth_waiting_pools &&
+      typeof dataHyg.auth_waiting_pools === "object" &&
+      !Array.isArray(dataHyg.auth_waiting_pools)
+        ? dataHyg.auth_waiting_pools
+        : auditHyg &&
+            auditHyg.auth_waiting_pools &&
+            typeof auditHyg.auth_waiting_pools === "object" &&
+            !Array.isArray(auditHyg.auth_waiting_pools)
+          ? auditHyg.auth_waiting_pools
+          : {};
+    const authWaitingPools = {};
+    Object.entries(rawAuthWaitingPools).forEach(([k, v]) => {
+      if (v) authWaitingPools[String(k || "").trim().toLowerCase()] = v;
+    });
+    const extractSuppressedKeys = (raw) =>
+      Array.isArray(raw)
+        ? raw
+        : raw && typeof raw === "object"
+          ? Object.keys(raw).filter((k) => raw[k] !== false && raw[k] !== null && raw[k] !== undefined)
+          : [];
+    const hasDataSuppressed = Boolean(
+      dataHyg && dataHyg.suppressed_workers !== undefined && dataHyg.suppressed_workers !== null
+    );
+    const suppressedRaw = hasDataSuppressed
+      ? extractSuppressedKeys(dataHyg.suppressed_workers)
+      : auditHyg && auditHyg.suppressed_workers !== undefined && auditHyg.suppressed_workers !== null
+        ? extractSuppressedKeys(auditHyg.suppressed_workers)
+        : [];
     const suppressedSet = new Set(
-      (audit.hygiene && Array.isArray(audit.hygiene.suppressed_workers) ? audit.hygiene.suppressed_workers : []).map(
-        (s) => String(s || "").trim().toLowerCase()
-      )
+      suppressedRaw.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean)
     );
     const coolingWorkerIds = new Set(
       (
@@ -2891,7 +3011,12 @@
             cliCooling += 1;
           } else if (poolAuthWait) {
             cliAuthWaiting += 1;
-          } else if (Boolean(w.stale) && hygieneRunning && !suppressedSet.has(`${pname}:${wid}`)) {
+          } else if (
+            Boolean(w.stale) &&
+            hygieneRunning &&
+            !suppressedSet.has(`${pname}:${wid}`) &&
+            !suppressedSet.has(wid)
+          ) {
             cliRecovering += 1;
           } else {
             cliActionableMissing += 1;
@@ -2968,10 +3093,12 @@
           statusEl.className = "status-pill status-ok";
         }
       } else if (allServicesUp && hasAutoPools && cliRunning === 0) {
-        setStatusPillText(`Services Running (${d.running_count}/${d.expected_count}) · Solvers Stopped (0/${cliTotal})`);
+        const suffix = cliAuthWaiting > 0 ? " · sign-in needed" : "";
+        setStatusPillText(`Services Running (${d.running_count}/${d.expected_count}) · Solvers Stopped (0/${cliTotal})${suffix}`);
         statusEl.className = "status-pill status-warn";
       } else if (allServicesUp && hasAutoPools) {
         const parts = [`${d.running_count}/${d.expected_count} services`, `${cliRunning}/${cliTotal} solver${cliTotal === 1 ? "" : "s"}`];
+        if (cliAuthWaiting > 0) parts.push("sign-in needed");
         if (ovCounts.expected > 0 && !allOvUp) {
           parts.push(`${ovCounts.running}/${ovCounts.expected} overseer`);
         }
@@ -3378,29 +3505,42 @@
     "UNSYSTEMATIZED_REPEAT",
     "SYSTEMATIZATION_INCOMPLETE",
     "DOWNSTREAM_LIMIT_PARITY",
-    "OWNERLESS_CLAIM_LOCKS",
-    "STALE_GIT_OR_BATCH_LOCKS",
-    "QUEUE_EXHAUSTION_APPROACHING",
-    "CRITIC_VERDICT_RED",
     "CRITIC_VERDICT_YELLOW",
-    "RESCUE_BLOAT",
-    "HANDOFF_FAILURES",
     "BACKLOG_PRESSURE",
     "WEDGE_GRIDLOCK_DUE",
   ]);
 
-  function humanizeFleetFlag(rawFlag, { allServicesStopped, refresherStopped, refresherLastError }) {
+  const _SUPPRESSED_WARNING_FLEET_FLAGS = new Set([
+    "CRITIC_VERDICT_YELLOW",
+    "BACKLOG_PRESSURE",
+  ]);
+
+  const _HARNESS_VIEW_FLEET_BLOCKERS = new Set([
+    "SITE_UPLOAD_CAP_BACKOFF",
+    "QUEUE_CORRUPT",
+    "LOCK_COLLISION",
+    "BACKEND_LOAD_ERROR",
+    "BACKEND_PLUGIN_UNTRUSTED",
+    "REPEATED_SEND_FAILURES",
+    "SUBMITTER_OFFLINE_WITH_PENDING",
+    "OFFLINE_SUBMITTER_UNSENT",
+    "STALE_PROCESSING",
+  ]);
+
+  function humanizeFleetFlag(rawFlag, { allServicesStopped, refresherStopped, refresherLastError } = {}) {
     const raw = String(rawFlag || "").trim();
     if (!raw) return null;
     const code = raw.split(/[\s(]/, 1)[0].toUpperCase();
     if (_INTERNAL_FLEET_FLAGS.has(code)) return null;
     if (code === "QUEUE_STALE") {
       if (allServicesStopped) return null;
-      if (!refresherStopped && !refresherLastError) return null;
       if (!refresherStopped && refresherLastError) {
         return { text: "Problem list refresh failed", cls: "badge-warn", raw };
       }
-      return { text: "Problem Refresher stopped", cls: "badge-warn", raw };
+      if (refresherStopped) {
+        return { text: "Problem Refresher stopped", cls: "badge-warn", raw };
+      }
+      return { text: "Problem list stale", cls: "badge-warn", raw };
     }
     if (code === "SUBMITTER_OFFLINE") {
       return allServicesStopped ? null : { text: "Proof Submitter stopped", cls: "badge-warn", raw };
@@ -3414,6 +3554,13 @@
       SITE_UPLOAD_CAP_BACKOFF: ["Site upload cap (100 MB)", "badge-info"],
       LOCK_COLLISION: ["Duplicate solver claim", "badge-err"],
       BACKEND_LOAD_ERROR: ["Compute backend error", "badge-err"],
+      BACKEND_PLUGIN_UNTRUSTED: ["Compute backend plugin untrusted", "badge-err"],
+      HANDOFF_FAILURES: ["Handoff failures", "badge-err"],
+      OWNERLESS_CLAIM_LOCKS: ["Ownerless claim locks", "badge-warn"],
+      STALE_GIT_OR_BATCH_LOCKS: ["Stale git/batch locks", "badge-warn"],
+      QUEUE_EXHAUSTION_APPROACHING: ["Problem queue running low", "badge-warn"],
+      CRITIC_VERDICT_RED: ["Blind critic flagged issues", "badge-err"],
+      RESCUE_BLOAT: ["High open rescue count", "badge-warn"],
     };
     if (map[code]) {
       return { text: map[code][0], cls: map[code][1], raw };
@@ -3617,11 +3764,60 @@
 
   function renderOverview(data, opts = {}) {
     clearBootPending();
+    const isFromCache = Boolean(opts && opts.fromCache);
     if (data && data.harness_models && typeof data.harness_models === "object") {
       state.harnessModels = data.harness_models;
     }
-    if (!(opts && opts.fromCache)) {
+    if (!isFromCache) {
       saveOverviewCache(data);
+    }
+    const liveWrapEl = $("ov-live-content");
+    if (liveWrapEl) {
+      if (liveWrapEl.classList) liveWrapEl.classList.toggle("is-cached-snapshot", isFromCache);
+      if (typeof liveWrapEl.setAttribute === "function") {
+        if (isFromCache) liveWrapEl.setAttribute("data-cached-snapshot", "true");
+        else if (typeof liveWrapEl.removeAttribute === "function") {
+          liveWrapEl.removeAttribute("data-cached-snapshot");
+        }
+      }
+    }
+    const syncIndEl = $("sync-indicator");
+    if (syncIndEl) {
+      if (syncIndEl.classList) syncIndEl.classList.toggle("is-cached", isFromCache);
+      if (isFromCache) {
+        syncIndEl.textContent = "Cached · Syncing...";
+        syncIndEl.title = "Showing cached snapshot while syncing live status...";
+      } else if (syncIndEl.title === "Showing cached snapshot while syncing live status...") {
+        syncIndEl.title = "";
+      }
+    }
+    let cacheBanner = $("ov-cached-snapshot-banner");
+    if (isFromCache) {
+      if (!cacheBanner && typeof document !== "undefined" && typeof document.createElement === "function") {
+        const bannersBar = $("ov-banners-bar");
+        if (bannersBar && typeof bannersBar.appendChild === "function") {
+          cacheBanner = document.createElement("div");
+          cacheBanner.id = "ov-cached-snapshot-banner";
+          cacheBanner.className = "banner banner-info";
+          cacheBanner.innerHTML =
+            '<div><strong>Cached Snapshot</strong> <span id="ov-cached-snapshot-detail">Showing previous workspace status while syncing live data…</span></div>';
+          bannersBar.appendChild(cacheBanner);
+        }
+      }
+      if (cacheBanner) {
+        const cacheTs = Number(opts && opts.cacheTs);
+        const tsPart =
+          Number.isFinite(cacheTs) && cacheTs > 0
+            ? ` (saved ${fmtTimeShort(new Date(cacheTs).toISOString())})`
+            : "";
+        setText(
+          "ov-cached-snapshot-detail",
+          `Showing previous workspace status${tsPart} while syncing live data…`
+        );
+        toggleHidden("ov-cached-snapshot-banner", false);
+      }
+    } else if (cacheBanner) {
+      toggleHidden("ov-cached-snapshot-banner", true);
     }
     const audit = data.audit || {};
     const host = audit.host || {};
@@ -3764,10 +3960,20 @@
         servicesUpNow &&
         !anyCliActiveNow &&
         !anyMcpActiveNow;
+      const ovDataHyg = data.hygiene && typeof data.hygiene === "object" ? data.hygiene : null;
+      const ovAuditHyg = audit.hygiene && typeof audit.hygiene === "object" ? audit.hygiene : null;
       const authWaitingMap =
-        audit.hygiene && audit.hygiene.auth_waiting_pools && typeof audit.hygiene.auth_waiting_pools === "object"
-          ? audit.hygiene.auth_waiting_pools
-          : {};
+        ovDataHyg &&
+        ovDataHyg.auth_waiting_pools &&
+        typeof ovDataHyg.auth_waiting_pools === "object" &&
+        !Array.isArray(ovDataHyg.auth_waiting_pools)
+          ? ovDataHyg.auth_waiting_pools
+          : ovAuditHyg &&
+              ovAuditHyg.auth_waiting_pools &&
+              typeof ovAuditHyg.auth_waiting_pools === "object" &&
+              !Array.isArray(ovAuditHyg.auth_waiting_pools)
+            ? ovAuditHyg.auth_waiting_pools
+            : {};
       const authWaitingEntries = Object.values(authWaitingMap).filter(
         (v) =>
           v &&
@@ -3778,7 +3984,7 @@
         clearCooldownBannerBtn.hidden = true;
         toggleHidden("btn-banner-clear-cooldown", true);
       }
-      if (idleNoSolvers && authWaitingEntries.length > 0) {
+      if (!isPaused && !fleetBlockedExt && servicesUpNow && authWaitingEntries.length > 0) {
         const harnessNames = Array.from(
           new Set(
             authWaitingEntries
@@ -5028,6 +5234,10 @@
         if (errCount > 0) extras.push(`${errCount} tick error(s)`);
         if (alertCount > 0) extras.push(`${alertCount} alert(s)`);
         hygEl.title = `Automated Health Monitor snapshot is stale${agePart}${extras.length ? " · " + extras.join(", ") : ""}`;
+      } else if (isFromCache && isLive) {
+        hygEl.textContent = "Health Monitor: Cached";
+        hygEl.className = "badge badge-muted";
+        hygEl.title = `Cached Health Monitor snapshot — syncing live status${agePart}`;
       } else if (isLive) {
         hygEl.textContent = errCount > 0 ? `Health Monitor: Degraded (${errCount})` : "Health Monitor: Live";
         hygEl.className = errCount > 0 ? "badge badge-warn" : "badge badge-ok";
@@ -5045,16 +5255,21 @@
     const flagsEl = $("ov-overseer-flags") || $("ov-fleet-flags");
     if (flagsEl) {
       const refresherLastError = Boolean((audit.refresher || {}).last_error);
+      const rawFleetFlags = (audit.fleet_flags || []).filter((f) => !isClearFlag(f));
       const pills = [];
       if (isFiltered) {
-        (audit.fleet_flags || [])
-          .filter((f) => String(f || "").startsWith("SITE_UPLOAD_CAP_BACKOFF"))
-          .forEach((f) => {
-            const nice = humanizeFleetFlag(f, { allServicesStopped, refresherStopped, refresherLastError });
+        let hasOtherFleetWarning = false;
+        rawFleetFlags.forEach((f) => {
+          const code = String(f || "").trim().split(/[\s(]/, 1)[0].toUpperCase();
+          const nice = humanizeFleetFlag(f, { allServicesStopped, refresherStopped, refresherLastError });
+          if (_HARNESS_VIEW_FLEET_BLOCKERS.has(code)) {
             if (nice) {
               pills.push(`<span class="badge ${esc(nice.cls)}" title="${esc(nice.raw)}">${esc(nice.text)}</span>`);
             }
-          });
+          } else if (nice || _SUPPRESSED_WARNING_FLEET_FLAGS.has(code)) {
+            hasOtherFleetWarning = true;
+          }
+        });
         const flagCounts = new Map();
         harnessWorkers.forEach((w) => {
           (w.flags || [])
@@ -5070,27 +5285,39 @@
           pills.push(`<span class="badge badge-warn">${esc(txt)}${cnt > 1 ? ` (${esc(cnt)})` : ""}</span>`);
         });
         if (!pills.length) {
-          pills.push(
-            allServicesStopped
-              ? `<span class="badge badge-muted">Services stopped — start services when ready</span>`
-              : `<span class="badge badge-ok" title="NO_AUTO_FLAGS">All ${esc(hLabel)} checks healthy</span>`
-          );
+          if (allServicesStopped) {
+            pills.push(`<span class="badge badge-muted">Services stopped — start services when ready</span>`);
+          } else if (hasOtherFleetWarning) {
+            pills.push(
+              `<span class="badge badge-muted" title="Fleet-wide warning active — switch to All Harnesses to view all fleet flags">No ${esc(hLabel)} worker flags</span>`
+            );
+          } else {
+            pills.push(`<span class="badge badge-ok" title="NO_AUTO_FLAGS">All ${esc(hLabel)} checks healthy</span>`);
+          }
         }
       } else {
-        (audit.fleet_flags || [])
-          .filter((f) => !isClearFlag(f))
-          .forEach((f) => {
-            const nice = humanizeFleetFlag(f, { allServicesStopped, refresherStopped, refresherLastError });
-            if (nice) {
-              pills.push(
-                `<span class="badge ${esc(nice.cls)}" title="${esc(nice.raw)}">${esc(nice.text)}</span>`
-              );
-            }
-          });
+        let hasSuppressedWarning = false;
+        const suppressedWarnRaw = [];
+        rawFleetFlags.forEach((f) => {
+          const code = String(f || "").trim().split(/[\s(]/, 1)[0].toUpperCase();
+          const nice = humanizeFleetFlag(f, { allServicesStopped, refresherStopped, refresherLastError });
+          if (nice) {
+            pills.push(
+              `<span class="badge ${esc(nice.cls)}" title="${esc(nice.raw)}">${esc(nice.text)}</span>`
+            );
+          } else if (_SUPPRESSED_WARNING_FLEET_FLAGS.has(code)) {
+            hasSuppressedWarning = true;
+            suppressedWarnRaw.push(String(f || "").trim());
+          }
+        });
         if (!pills.length) {
-          flagsEl.innerHTML = allServicesStopped
-            ? `<span class="badge badge-muted">Services stopped — start services when ready</span>`
-            : `<span class="badge badge-ok" title="NO_AUTO_FLAGS">All checks healthy</span>`;
+          if (allServicesStopped) {
+            flagsEl.innerHTML = `<span class="badge badge-muted">Services stopped — start services when ready</span>`;
+          } else if (hasSuppressedWarning) {
+            flagsEl.innerHTML = `<span class="badge badge-warn" title="${esc(suppressedWarnRaw.join(" · "))}">Fleet warnings active</span>`;
+          } else {
+            flagsEl.innerHTML = `<span class="badge badge-ok" title="NO_AUTO_FLAGS">All checks healthy</span>`;
+          }
         }
       }
       if (pills.length) {
@@ -9916,9 +10143,15 @@
     }
   }
 
-  function loadViewedInboxIds() {
+  function viewedInboxStorageKey(wsOverride = "") {
+    const ws = String(wsOverride || state.workspaceRoot || "").trim().toLowerCase();
+    return ws ? `${VIEWED_INBOX_KEY}:${shortHash(ws)}` : VIEWED_INBOX_KEY;
+  }
+
+  function loadViewedInboxIds(wsOverride = "") {
     try {
-      const raw = window.localStorage && window.localStorage.getItem(VIEWED_INBOX_KEY);
+      const key = viewedInboxStorageKey(wsOverride);
+      const raw = window.localStorage && window.localStorage.getItem(key);
       const arr = raw ? JSON.parse(raw) : [];
       if (Array.isArray(arr)) {
         return new Set(arr.map((x) => String(x || "")).filter(Boolean).slice(-500));
@@ -9929,19 +10162,35 @@
     return new Set();
   }
 
-  function saveViewedInboxIds(idSet) {
+  function saveViewedInboxIds(idSet, wsOverride = "") {
     try {
       if (window.localStorage) {
-        window.localStorage.setItem(VIEWED_INBOX_KEY, JSON.stringify(Array.from(idSet).slice(-500)));
+        const key = viewedInboxStorageKey(wsOverride);
+        window.localStorage.setItem(key, JSON.stringify(Array.from(idSet).slice(-500)));
       }
     } catch (_err) {
       /* ignore sandboxed storage errors */
     }
   }
 
-  state.viewedInboxIds = loadViewedInboxIds();
+  function loadViewedInboxIdsForCurrentWorkspace() {
+    const key = viewedInboxStorageKey();
+    state.viewedInboxIds = loadViewedInboxIds();
+    state._viewedInboxWsKey = key;
+  }
+
+  function ensureViewedInboxIdsLoaded() {
+    const key = viewedInboxStorageKey();
+    if (state._viewedInboxWsKey !== key) {
+      state.viewedInboxIds = loadViewedInboxIds();
+      state._viewedInboxWsKey = key;
+    }
+  }
+
+  loadViewedInboxIdsForCurrentWorkspace();
 
   function markInboxViewed(workerName, msgsRaw) {
+    ensureViewedInboxIdsLoaded();
     const msgs = Array.isArray(msgsRaw) ? msgsRaw : [];
     let unackedCount = 0;
     let changed = false;
@@ -9961,6 +10210,7 @@
 
   function getUnviewedInboxCount(wObj) {
     if (!wObj) return 0;
+    ensureViewedInboxIdsLoaded();
     if (Array.isArray(wObj.unread_inbox_ids)) {
       return wObj.unread_inbox_ids.reduce(
         (acc, id) => (id && !state.viewedInboxIds.has(String(id)) ? acc + 1 : acc),
@@ -10429,7 +10679,7 @@
         regenerate ? "/api/prompts/regenerate" : "/api/prompts"
       );
       if (reqSeq !== state.promptsReqSeq || wsEpoch !== state.workspaceEpoch) return;
-      if (data.workspace_root) state.workspaceRoot = String(data.workspace_root);
+      if (handleUnexpectedWorkspaceMismatch(data.workspace_root)) return;
       state.prompts = data;
       renderPrompts(data);
       if (regenerate) {
@@ -13356,7 +13606,7 @@
     box.classList.remove("hidden");
   }
 
-  function setWizardStep(step, { force = false } = {}) {
+  function setWizardStep(step, { force = false, skipProvisionCheck = false } = {}) {
     hideHelpPopover();
     const s = Math.max(1, Math.min(5, Number(step)));
     if (!force && s > state.wizardStep) {
@@ -13403,7 +13653,7 @@
     }
     if (s === 4) {
       renderWizardSummary();
-      checkActiveProvisionJob();
+      if (!skipProvisionCheck) checkActiveProvisionJob();
     }
     if (s === 5) loadWizardStep5();
     syncWizardProgressUi();
@@ -13649,7 +13899,7 @@
     try {
       const { data } = await api("GET", docUrl);
       if (reqSeq !== state.doctorReqSeq || wsEpoch !== state.workspaceEpoch) return;
-      if (data.workspace_root) state.workspaceRoot = String(data.workspace_root);
+      if (handleUnexpectedWorkspaceMismatch(data.workspace_root)) return;
       if (data.elan_override_error) {
         toast(data.elan_override_error, "warn");
       } else if (effectiveElan && data.has_local_lake && data.elan_home) {
@@ -14166,8 +14416,11 @@
       const { data } = await api("GET", "/api/wizard/provision?since=0");
       if (reqSeq !== state.provCheckReqSeq || wsEpoch !== state.workspaceEpoch) return;
       if (!data || (data.status !== "running" && data.status !== "cancelling") || !data.id) return;
-      const matchesActive = !data.workspace_root || !state.workspaceRoot || data.workspace_root === state.workspaceRoot;
-      const matchesTarget = Boolean(state.provTargetWorkspace && data.workspace_root === state.provTargetWorkspace);
+      const matchesActive =
+        !data.workspace_root || !state.workspaceRoot || sameWorkspaceRoot(data.workspace_root, state.workspaceRoot);
+      const matchesTarget = Boolean(
+        state.provTargetWorkspace && sameWorkspaceRoot(data.workspace_root, state.provTargetWorkspace)
+      );
       if (!matchesActive && !matchesTarget) {
         return;
       }
@@ -14470,7 +14723,29 @@
         return;
       }
       try {
-        const { data } = await api("GET", `/api/wizard/provision?since=${state.provLogOffset}`);
+        const provUrl = `/api/wizard/provision?since=${state.provLogOffset}`;
+        let resp;
+        try {
+          resp = await api("GET", provUrl, null, {
+            provTargetWorkspace: state.provTargetWorkspace || "",
+          });
+        } catch (provErr) {
+          if (
+            provErr &&
+            provErr.status === 409 &&
+            provErr.code === "workspace_mismatch" &&
+            provErr.activeWorkspace &&
+            state.provTargetWorkspace &&
+            sameWorkspaceRoot(provErr.activeWorkspace, state.provTargetWorkspace)
+          ) {
+            resp = await api("GET", provUrl, null, {
+              workspaceHeaderOverride: state.provTargetWorkspace,
+            });
+          } else {
+            throw provErr;
+          }
+        }
+        const { data } = resp;
         if (
           wsEpoch !== state.workspaceEpoch ||
           pollSeq !== state.provPollSeq ||
@@ -14478,7 +14753,7 @@
         ) {
           return;
         }
-        if (data.workspace_root && expectedWs && data.workspace_root !== expectedWs) {
+        if (data.workspace_root && expectedWs && !sameWorkspaceRoot(data.workspace_root, expectedWs)) {
           return;
         }
         if (expectedJobId && data.id && data.id !== expectedJobId) {
@@ -14529,6 +14804,49 @@
         } else if (data.status === "done") {
           const warnings =
             data.result && Array.isArray(data.result.warnings) ? data.result.warnings : [];
+          const switchedWs = Boolean(
+            completedTargetWs &&
+              state.workspaceRoot &&
+              completedTargetWs.toLowerCase() !== state.workspaceRoot.toLowerCase()
+          );
+          if (switchedWs) {
+            const provLogEl = $("wiz-prov-log");
+            const savedProvLog = provLogEl ? provLogEl.textContent : "";
+            const provLogDetEl = $("wiz-prov-log-details");
+            const savedLogDetHidden = provLogDetEl ? provLogDetEl.classList.contains("hidden") : true;
+            const prevStep = state.wizardStep;
+            resetWorkspaceUiState();
+            state.workspaceRoot = completedTargetWs;
+            loadCollapsedSolverHarnesses();
+            loadViewedInboxIdsForCurrentWorkspace();
+            state.wizardVisitedSteps = new Set([1, 2, 3, 4]);
+            setWizardStep(prevStep >= 4 ? prevStep : 4, { force: true, skipProvisionCheck: true });
+            setVal("wiz-workspace", completedTargetWs);
+            renderProvisionStages(data);
+            toggleHidden("wiz-prov-progress", false);
+            if (provLogEl && savedProvLog) {
+              provLogEl.textContent = savedProvLog;
+            }
+            toggleHidden("wiz-prov-log-details", savedLogDetHidden);
+          } else {
+            if (completedTargetWs) {
+              const hadWs = Boolean(state.workspaceRoot);
+              state.workspaceRoot = completedTargetWs;
+              if (!hadWs) {
+                loadCollapsedSolverHarnesses();
+                loadViewedInboxIdsForCurrentWorkspace();
+              }
+            }
+            state.cargoPack.pendingSettings = {};
+            if (!state.settingsDirty) {
+              toggleHidden("settings-reload-banner", true);
+              state.settings = null;
+            } else {
+              showSettingsConflictBanner(
+                "Workspace setup completed — your unsaved Settings edits were kept. Reload from disk before saving."
+              );
+            }
+          }
           if (warnings.length > 0) {
             if (provStatus) {
               provStatus.textContent = "Complete with Warnings";
@@ -14544,18 +14862,6 @@
               provStatus.className = "status-pill status-ok";
             }
             toast("Workspace provisioning complete!", "ok");
-          }
-          if (completedTargetWs) {
-            state.workspaceRoot = completedTargetWs;
-          }
-          state.cargoPack.pendingSettings = {};
-          if (!state.settingsDirty) {
-            toggleHidden("settings-reload-banner", true);
-            state.settings = null;
-          } else {
-            showSettingsConflictBanner(
-              "Workspace setup completed — your unsaved Settings edits were kept. Reload from disk before saving."
-            );
           }
           state.wizardProvisionDone = true;
           state.prompts = null;
@@ -14587,7 +14893,11 @@
           );
           toggleHidden("wiz-prov-done-banner", false);
           syncWizardProgressUi();
-          broadcastSync("provision_done");
+          if (switchedWs) {
+            broadcastSync("workspace_switch", { workspace_root: completedTargetWs });
+          } else {
+            broadcastSync("provision_done");
+          }
           await Promise.all([
             refreshOverview({ silent: true, force: true }),
             loadWizardData(),
@@ -15571,20 +15881,23 @@
   }
 
   function buildEffortOptionsHtml(harness, model, currentEffort) {
-    const info = getEffortsForHarnessModel(harness, model);
+    const h = String(harness || "").trim().toLowerCase();
+    const info = getEffortsForHarnessModel(h, model);
     const cur = String(currentEffort || "default").trim().toLowerCase() || "default";
-    const opts = [`<option value="default"${cur === "default" ? " selected" : ""}>App default</option>`];
+    const preserveSaved = cur !== "default" && !EFFORT_UNSUPPORTED_HARNESSES.has(h);
+    const effSelected = preserveSaved || info.supported ? cur : "default";
+    const opts = [`<option value="default"${effSelected === "default" ? " selected" : ""}>App default</option>`];
     const seen = new Set(["default"]);
     if (info.supported) {
       info.efforts.forEach((ef) => {
         const k = String(ef || "").trim().toLowerCase();
         if (!k || seen.has(k)) return;
         seen.add(k);
-        opts.push(`<option value="${esc(k)}"${cur === k ? " selected" : ""}>${esc(effortLabel(k))}</option>`);
+        opts.push(`<option value="${esc(k)}"${effSelected === k ? " selected" : ""}>${esc(effortLabel(k))}</option>`);
       });
-      if (!seen.has(cur)) {
-        opts.push(`<option value="${esc(cur)}" selected>${esc(effortLabel(cur))}</option>`);
-      }
+    }
+    if (!seen.has(effSelected)) {
+      opts.push(`<option value="${esc(effSelected)}" selected>${esc(effortLabel(effSelected))}</option>`);
     }
     return {
       html: opts.join(""),
@@ -15604,14 +15917,25 @@
     }
     if (effortEl) {
       const effInfo = buildEffortOptionsHtml(h, mVal, eVal);
-      let nextEff = effInfo.disabled ? "default" : eVal;
-      if (opts.clampUnsupported && !effInfo.disabled && nextEff !== "default" && !effInfo.efforts.includes(nextEff)) {
-        nextEff = "default";
+      let nextEff = EFFORT_UNSUPPORTED_HARNESSES.has(h) ? "default" : eVal;
+      let clamped = false;
+      if (opts.clampUnsupported) {
+        if (effInfo.disabled) {
+          nextEff = "default";
+          clamped = true;
+        } else if (nextEff !== "default" && !effInfo.efforts.includes(nextEff)) {
+          nextEff = "default";
+          clamped = true;
+        }
       }
       const finalInfo = nextEff === eVal ? effInfo : buildEffortOptionsHtml(h, mVal, nextEff);
       effortEl.innerHTML = finalInfo.html;
       effortEl.disabled = finalInfo.disabled;
       effortEl.value = nextEff;
+      if (typeof effortEl.setAttribute === "function" && typeof effortEl.removeAttribute === "function") {
+        if (clamped) effortEl.setAttribute("data-effort-clamped", "1");
+        else effortEl.removeAttribute("data-effort-clamped");
+      }
     }
   }
 
@@ -15916,6 +16240,8 @@
     const collected = rows.map((row, idx) => {
       const base = state.settingsPools[idx] || makeDefaultPool(`pool-${idx + 1}`);
       const item = { ...base };
+      const harnessEl = typeof row.querySelector === "function" ? row.querySelector('[data-pool-key="harness"]') : null;
+      const effectiveHarness = String((harnessEl && harnessEl.value) || base.harness || "").trim().toLowerCase();
       row.querySelectorAll("[data-pool-key]").forEach((el) => {
         const key = el.getAttribute("data-pool-key");
         if (!key || key === "model-select") return;
@@ -15924,6 +16250,18 @@
           item[key] = raw === "" ? "" : Number(raw);
         } else if (key === "model") {
           item[key] = raw === "" ? "default" : raw;
+        } else if (key === "effort") {
+          if (el.disabled) {
+            if (EFFORT_UNSUPPORTED_HARNESSES.has(effectiveHarness)) {
+              item[key] = "default";
+            } else if (typeof el.getAttribute === "function" && el.getAttribute("data-effort-clamped") === "1") {
+              item[key] = raw.toLowerCase() || "default";
+            } else {
+              item[key] = String(base.effort || raw || "default").trim().toLowerCase() || "default";
+            }
+          } else {
+            item[key] = raw;
+          }
         } else {
           item[key] = raw;
         }
@@ -16607,7 +16945,7 @@
       if (reqSeq !== state.settingsReqSeq || wsEpoch !== state.workspaceEpoch) return false;
       if (respectEditSeq && state.settingsEditSeq !== editSeqAtStart) return false;
       if (state.settingsDirty && !force) return false;
-      if (data.workspace_root) state.workspaceRoot = String(data.workspace_root);
+      if (handleUnexpectedWorkspaceMismatch(data.workspace_root)) return false;
       state.settings = data;
       if (data && data.harness_models && typeof data.harness_models === "object") {
         state.harnessModels = data.harness_models;
@@ -17174,18 +17512,24 @@
         })(),
         efforts: (() => {
           const base = curOv.efforts && typeof curOv.efforts === "object" ? cloneJson(curOv.efforts) : {};
-          if (hasEl("set-ov-effort-codex")) {
-            const v = getVal("set-ov-effort-codex", base.codex || "xhigh").trim().toLowerCase() || "xhigh";
-            if ("codex" in base || v !== "xhigh") base.codex = v;
-          }
-          if (hasEl("set-ov-effort-claude")) {
-            const v = getVal("set-ov-effort-claude", base["claude-code"] || "xhigh").trim().toLowerCase() || "xhigh";
-            if ("claude-code" in base || v !== "xhigh") base["claude-code"] = v;
-          }
-          if (hasEl("set-ov-effort-antigravity")) {
-            const v = getVal("set-ov-effort-antigravity", base.antigravity || "xhigh").trim().toLowerCase() || "xhigh";
-            if ("antigravity" in base || v !== "xhigh") base.antigravity = v;
-          }
+          const applyEff = (elId, hKey, defVal) => {
+            const el = $(elId);
+            if (!el) return;
+            const hNorm = String(hKey || "").trim().toLowerCase();
+            if (el.disabled) {
+              if (EFFORT_UNSUPPORTED_HARNESSES.has(hNorm)) {
+                if (hKey in base) base[hKey] = "default";
+                return;
+              }
+              const wasClamped = typeof el.getAttribute === "function" && el.getAttribute("data-effort-clamped") === "1";
+              if (!wasClamped) return;
+            }
+            const v = String(el.value ?? "").trim().toLowerCase() || (base[hKey] || defVal);
+            if (hKey in base || v !== defVal) base[hKey] = v;
+          };
+          applyEff("set-ov-effort-codex", "codex", "xhigh");
+          applyEff("set-ov-effort-claude", "claude-code", "xhigh");
+          applyEff("set-ov-effort-antigravity", "antigravity", "xhigh");
           return base;
         })(),
         critic_models: (() => {
@@ -17206,18 +17550,24 @@
         })(),
         critic_efforts: (() => {
           const base = curOv.critic_efforts && typeof curOv.critic_efforts === "object" ? cloneJson(curOv.critic_efforts) : {};
-          if (hasEl("set-critic-effort-claude")) {
-            const v = getVal("set-critic-effort-claude", base["claude-code"] || "high").trim().toLowerCase() || "high";
-            if ("claude-code" in base || v !== "high") base["claude-code"] = v;
-          }
-          if (hasEl("set-critic-effort-codex")) {
-            const v = getVal("set-critic-effort-codex", base.codex || "high").trim().toLowerCase() || "high";
-            if ("codex" in base || v !== "high") base.codex = v;
-          }
-          if (hasEl("set-critic-effort-antigravity")) {
-            const v = getVal("set-critic-effort-antigravity", base.antigravity || "high").trim().toLowerCase() || "high";
-            if ("antigravity" in base || v !== "high") base.antigravity = v;
-          }
+          const applyEff = (elId, hKey, defVal) => {
+            const el = $(elId);
+            if (!el) return;
+            const hNorm = String(hKey || "").trim().toLowerCase();
+            if (el.disabled) {
+              if (EFFORT_UNSUPPORTED_HARNESSES.has(hNorm)) {
+                if (hKey in base) base[hKey] = "default";
+                return;
+              }
+              const wasClamped = typeof el.getAttribute === "function" && el.getAttribute("data-effort-clamped") === "1";
+              if (!wasClamped) return;
+            }
+            const v = String(el.value ?? "").trim().toLowerCase() || (base[hKey] || defVal);
+            if (hKey in base || v !== defVal) base[hKey] = v;
+          };
+          applyEff("set-critic-effort-claude", "claude-code", "high");
+          applyEff("set-critic-effort-codex", "codex", "high");
+          applyEff("set-critic-effort-antigravity", "antigravity", "high");
           return base;
         })(),
         nudge_command_argv: argvParsed,
@@ -19671,9 +20021,11 @@
               const effRendered = buildEffortOptionsHtml(curPool.harness, curPool.model, curPool.effort);
               if (effRendered.disabled) {
                 curPool.effort = "default";
-                effSel.innerHTML = effRendered.html;
+                effSel.innerHTML = buildEffortOptionsHtml(curPool.harness, curPool.model, "default").html;
                 effSel.value = "default";
+                if (typeof effSel.setAttribute === "function") effSel.setAttribute("data-effort-clamped", "1");
               } else {
+                if (typeof effSel.removeAttribute === "function") effSel.removeAttribute("data-effort-clamped");
                 const keep = effRendered.efforts.includes(String(curPool.effort || "").toLowerCase());
                 if (!keep) curPool.effort = "default";
                 effSel.innerHTML = buildEffortOptionsHtml(curPool.harness, curPool.model, curPool.effort).html;
@@ -20468,6 +20820,8 @@
           closeModal("modal-workspace");
           resetWorkspaceUiState();
           state.workspaceRoot = String(data.workspace_root || "");
+          loadCollapsedSolverHarnesses();
+          loadViewedInboxIdsForCurrentWorkspace();
           broadcastSync("workspace_switch", { workspace_root: state.workspaceRoot });
           toast(`Switched workspace to ${state.workspaceRoot}`, "ok");
           await refreshOverview({ silent: true });
@@ -21566,9 +21920,11 @@
                   const effRendered = buildEffortOptionsHtml(curPool.harness, curPool.model, curPool.effort);
                   if (effRendered.disabled) {
                     curPool.effort = "default";
-                    effortSel.innerHTML = effRendered.html;
+                    effortSel.innerHTML = buildEffortOptionsHtml(curPool.harness, curPool.model, "default").html;
                     effortSel.value = "default";
+                    if (typeof effortSel.setAttribute === "function") effortSel.setAttribute("data-effort-clamped", "1");
                   } else {
+                    if (typeof effortSel.removeAttribute === "function") effortSel.removeAttribute("data-effort-clamped");
                     const keep = effRendered.efforts.includes(String(curPool.effort || "").toLowerCase());
                     if (!keep) curPool.effort = "default";
                     effortSel.innerHTML = buildEffortOptionsHtml(curPool.harness, curPool.model, curPool.effort).html;
@@ -22021,6 +22377,18 @@
         ? null
         : refreshOverview({ silent: true, force: true });
       const { data: boot } = await bootPromise;
+      const bootWs = boot && boot.workspace_root ? String(boot.workspace_root).trim() : "";
+      const bootSwitchedWs = Boolean(
+        bootWs && state.workspaceRoot && !sameWorkspaceRoot(state.workspaceRoot, bootWs)
+      );
+      if (bootSwitchedWs) {
+        resetWorkspaceUiState();
+      }
+      if (bootWs) {
+        state.workspaceRoot = bootWs;
+        loadCollapsedSolverHarnesses();
+        loadViewedInboxIdsForCurrentWorkspace();
+      }
       state.bootInitialized = Boolean(boot && boot.initialized);
       syncOverviewWideLayout();
       state.trayActive = Boolean(boot && boot.tray_active);
@@ -22047,13 +22415,16 @@
       if (Object.keys(pendingUiPrefs).length > 0) {
         flushPendingUiPrefs();
       }
-      if (boot && boot.workspace_root) state.workspaceRoot = String(boot.workspace_root);
-      if (!state.overview) {
+      if (!state.overview && state.workspaceRoot) {
         tryHydrateCachedOverview(state.workspaceRoot);
       }
       renderGlobalBanners(boot);
       state.bootstrapped = true;
-      if (initialOvPromise) {
+      if (bootSwitchedWs) {
+        if (!skipInitialOverview) {
+          await refreshOverview({ silent: true, force: true });
+        }
+      } else if (initialOvPromise) {
         await initialOvPromise;
       }
       if (boot && !boot.initialized) {
@@ -22093,7 +22464,6 @@
     bindEvents();
     initHelpPopovers();
     initCrossTabSync();
-    tryHydrateCachedOverview();
 
     window.addEventListener("pagehide", () => {
       flushPendingUiPrefs({ keepalive: true });

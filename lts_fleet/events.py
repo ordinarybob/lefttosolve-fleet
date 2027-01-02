@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import stat
 import sys
 import threading
@@ -25,7 +26,7 @@ from .config import (
     redact_text_secrets,
     replace_with_retry,
 )
-from .resources import run_managed_subprocess
+from .resources import pid_is_alive, run_managed_subprocess
 
 _EVENTS_ROTATE_BYTES = 4 * 1024 * 1024  # 4 MiB
 _EVENTS_KEEP_ARCHIVES = 3
@@ -39,6 +40,13 @@ _BUS_MAX_SUMMARY_BYTES = 1024
 _BUS_MAX_PAYLOAD_BYTES = 12 * 1024  # Keep serialized bus rows comfortably under 16 KiB
 _BUS_MAX_META_BYTES = 64
 _JSONL_LOCK_TIMEOUT_SEC = 5.0
+_ROTATE_REPLACE_ATTEMPTS = 3
+_ROTATE_REPLACE_BASE_SLEEP_SEC = 0.01
+_ROTATE_MAX_RETRY_BUDGET_SEC = 0.5
+_ORPHAN_ROT_TMP_STALE_SEC = 300.0
+_ROT_TMP_PID_RE = re.compile(r"^(.+)\.(\d+)\.([0-9A-Za-z_-]+)$")
+_ROT_TMP_JSONL_RE = re.compile(r"^(.+\.jsonl)(?:\..+)?$")
+_ROT_TMP_UNPARSED_RE = re.compile(r"^(.+)\.([^.]+)\.([0-9A-Za-z_-]+)$")
 _MAX_ROTATED_ARCHIVES_SCAN = 10
 _TAIL_SKEW_TOLERANCE_SEC = 60.0
 # Allow moderate out-of-order bursts (e.g. NTP adjustments or cross-host clock drift) before halting backward tail scan.
@@ -276,69 +284,373 @@ def _write_ephemeral_text(path: Path, text: str) -> None:
 
 
 def _rotate_jsonl_locked(path: Path, *, max_bytes: int, backups: int) -> None:
-    """Rotate `path` -> `.1` -> ... -> `.{backups}` safely while the caller holds the sidecar lock."""
+    """Rotate `path` -> `.1` -> ... -> `.{backups}` archive-first while the caller holds the sidecar lock."""
+    p = Path(path)
     if max_bytes <= 0 or backups <= 0:
         return
-    if is_link_or_junction(path.parent) or is_link_or_junction(path):
-        raise ValueError(f"Refusing to rotate symlink/junction: {path}")
-    if not path.is_file():
+    if is_link_or_junction(p.parent) or is_link_or_junction(p):
+        raise ValueError(f"Refusing to rotate symlink/junction: {p}")
+    if not p.is_file():
         return
     for idx in range(1, backups + 1):
-        arch = path.with_name(f"{path.name}.{idx}")
+        arch = p.with_name(f"{p.name}.{idx}")
         if is_link_or_junction(arch):
             raise ValueError(f"Refusing to rotate through symlink/junction: {arch}")
 
-    dst_first = path.with_name(f"{path.name}.1")
-    if backups == 1:
-        replace_with_retry(path, dst_first)
+    deadline = time.monotonic() + _ROTATE_MAX_RETRY_BUDGET_SEC
+
+    def _bounded_replace(src: Path, dst: Path) -> None:
+        if time.monotonic() >= deadline:
+            replace_with_retry(src, dst, attempts=1, base_sleep_sec=0.0)
+        else:
+            replace_with_retry(
+                src,
+                dst,
+                attempts=_ROTATE_REPLACE_ATTEMPTS,
+                base_sleep_sec=_ROTATE_REPLACE_BASE_SLEEP_SEC,
+            )
+
+    dst_first = p.with_name(f"{p.name}.1")
+    if backups <= 1:
+        _bounded_replace(p, dst_first)
         return
 
-    nonce = f"{os.getpid()}.{uuid.uuid4().hex[:6]}"
-    staging = path.with_name(f".{path.name}.{nonce}.rot.tmp")
-    oldest_bak = path.with_name(f".{path.name}.{nonce}.old.tmp")
-    if is_link_or_junction(staging) or is_link_or_junction(oldest_bak):
-        raise ValueError(f"Refusing to rotate through symlink/junction staging path for: {path}")
+    # Shift existing archives oldest-to-newest up to the lowest vacant slot (or `.{backups}`)
+    # BEFORE renaming the live file to `.1` last. Any crash or Windows sharing violation
+    # mid-shift leaves the live JSONL file untouched at its real path with no hidden temp files.
+    first_free = backups
+    for idx in range(1, backups + 1):
+        arch = p.with_name(f"{p.name}.{idx}")
+        if not arch.exists():
+            first_free = idx
+            break
 
-    # Stage active file first so a rename failure leaves all existing archives untouched.
-    replace_with_retry(path, staging)
-    oldest_path = path.with_name(f"{path.name}.{backups}")
-    saved_oldest = False
-    shifted: list[tuple[Path, Path]] = []
+    for idx in range(first_free - 1, 0, -1):
+        src = p.with_name(f"{p.name}.{idx}")
+        if src.is_file():
+            dst = p.with_name(f"{p.name}.{idx + 1}")
+            _bounded_replace(src, dst)
+
+    _bounded_replace(p, dst_first)
+
+
+def _parse_orphaned_rotation_temp_name(name: str) -> tuple[str, str, int | None] | None:
+    """Parse legacy `.name.<pid>.<nonce>.(rot|old).tmp` filenames into `(kind, target_name, pid)`."""
+    if not name.startswith("."):
+        return None
+    if name.endswith(".rot.tmp"):
+        kind = "rot"
+        stem = name[1 : -len(".rot.tmp")]
+    elif name.endswith(".old.tmp"):
+        kind = "old"
+        stem = name[1 : -len(".old.tmp")]
+    else:
+        return None
+
+    pid: int | None = None
+    m = _ROT_TMP_PID_RE.match(stem)
+    if m is not None:
+        target_name = m.group(1)
+        try:
+            parsed_pid = int(m.group(2))
+            pid = parsed_pid if parsed_pid > 0 else None
+        except ValueError:
+            pid = None
+    else:
+        m_jsonl = _ROT_TMP_JSONL_RE.match(stem)
+        if m_jsonl is not None:
+            target_name = m_jsonl.group(1)
+        else:
+            m_unparsed = _ROT_TMP_UNPARSED_RE.match(stem)
+            target_name = m_unparsed.group(1) if m_unparsed is not None else stem
+
+    return kind, target_name, pid
+
+
+def _is_safe_rotation_target_name(target_name: str) -> bool:
+    if not target_name or target_name in (".", "..") or target_name.startswith("."):
+        return False
+    if "/" in target_name or "\\" in target_name or "\x00" in target_name:
+        return False
+    if os.sep in target_name or (os.altsep and os.altsep in target_name):
+        return False
+    return Path(target_name).name == target_name
+
+
+def _read_non_empty_lines_nofollow(path: Path) -> list[bytes]:
+    """Read non-empty newline-terminated byte lines from a regular file without following symlinks."""
+    lines: list[bytes] = []
+    with _open_reg_nofollow_nonblock(path) as rf:
+        for raw_line in rf:
+            cleaned = raw_line.rstrip(b"\r\n")
+            if cleaned.strip():
+                lines.append(cleaned + b"\n")
+    return lines
+
+
+def recover_orphaned_jsonl_rotation_temps(
+    directory: Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Recover dead-PID `.rot.tmp` files and clean dead-PID `.old.tmp` files in `directory`."""
+    result: dict[str, Any] = {
+        "recovered": [],
+        "removed_old": [],
+        "skipped_live": [],
+        "warnings": [],
+    }
+    base_dir = Path(directory)
+    if is_link_or_junction(base_dir):
+        result["warnings"].append(f"Refusing to scan symlink/junction directory: {base_dir}")
+        return result
+    if not base_dir.is_dir():
+        return result
+
+    now = time.time()
+    rot_groups: dict[str, list[tuple[int, int, str, Path]]] = {}
+    old_candidates: list[tuple[str, Path]] = []
+
     try:
-        if oldest_path.is_file():
-            replace_with_retry(oldest_path, oldest_bak)
-            saved_oldest = True
-        for idx in range(backups - 1, 0, -1):
-            src = path.with_name(f"{path.name}.{idx}")
-            if src.is_file():
-                dst = path.with_name(f"{path.name}.{idx + 1}")
-                replace_with_retry(src, dst)
-                shifted.append((src, dst))
-        replace_with_retry(staging, dst_first)
-    except BaseException:
-        for src, dst in reversed(shifted):
-            try:
-                if dst.is_file():
-                    replace_with_retry(dst, src)
-            except OSError:
-                pass
-        if saved_oldest:
-            try:
-                if oldest_bak.is_file():
-                    replace_with_retry(oldest_bak, oldest_path)
-            except OSError:
-                pass
+        with os.scandir(base_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError as exc:
+        result["warnings"].append(f"Could not scan directory {base_dir}: {exc}")
+        return result
+
+    for entry in entries:
+        parsed = _parse_orphaned_rotation_temp_name(entry.name)
+        if parsed is None:
+            continue
+        kind, target_name, pid = parsed
+        tmp_path = base_dir / entry.name
+        if is_link_or_junction(tmp_path):
+            result["warnings"].append(f"Skipped symlink/junction rotation temp: {entry.name}")
+            continue
         try:
-            if staging.is_file() and not path.exists():
-                replace_with_retry(staging, path)
-        except OSError:
-            pass
-        raise
-    if saved_oldest:
+            st = os.lstat(str(tmp_path))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            result["warnings"].append(f"Could not inspect {entry.name}: {exc}")
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            result["warnings"].append(f"Skipped non-regular rotation temp: {entry.name}")
+            continue
+
+        if pid is not None:
+            if pid_is_alive(pid):
+                result["skipped_live"].append(f"{entry.name} (pid={pid})")
+                continue
+        else:
+            age_sec = now - float(st.st_mtime)
+            if age_sec <= _ORPHAN_ROT_TMP_STALE_SEC:
+                result["skipped_live"].append(f"{entry.name} (age={max(0, int(age_sec))}s)")
+                continue
+
+        if kind == "old":
+            old_candidates.append((entry.name, tmp_path))
+            continue
+
+        if not _is_safe_rotation_target_name(target_name):
+            result["warnings"].append(f"Skipped rotation temp with unsafe target name: {entry.name}")
+            continue
+        rot_groups.setdefault(target_name, []).append((st.st_mtime_ns, st.st_size, entry.name, tmp_path))
+
+    for name, tmp_path in old_candidates:
+        if dry_run:
+            result["removed_old"].append(f"Would remove orphaned {name}")
+            continue
+        if is_link_or_junction(base_dir) or is_link_or_junction(tmp_path):
+            result["warnings"].append(f"Skipped symlink/junction rotation temp: {name}")
+            continue
         try:
-            oldest_bak.unlink(missing_ok=True)
-        except OSError:
-            pass
+            st = os.lstat(str(tmp_path))
+            if not stat.S_ISREG(st.st_mode):
+                result["warnings"].append(f"Skipped non-regular rotation temp: {name}")
+                continue
+            tmp_path.unlink()
+            result["removed_old"].append(f"Removed orphaned {name}")
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            result["warnings"].append(f"Could not remove orphaned {name}: {exc}")
+
+    for target_name, items in sorted(rot_groups.items()):
+        items.sort(key=lambda item: (item[0], item[2]))
+        target_path = base_dir / target_name
+        arch1_path = base_dir / f"{target_name}.1"
+        lock_path = base_dir / f"{target_name}.lock"
+
+        if is_link_or_junction(target_path) or is_link_or_junction(lock_path):
+            for _mt, _sz, name, _tp in items:
+                result["warnings"].append(
+                    f"Refusing to recover {name}: symlink/junction at {target_name} or {lock_path.name}"
+                )
+            continue
+
+        if dry_run:
+            target_exists = target_path.exists()
+            if target_exists and not target_path.is_file():
+                for _mt, _sz, name, _tp in items:
+                    result["warnings"].append(
+                        f"Refusing to recover {name}: target {target_name} is not a regular file"
+                    )
+                continue
+            arch1_exists = is_link_or_junction(arch1_path) or arch1_path.exists()
+            pending = list(items)
+            if not target_exists and pending:
+                _mt, _sz, newest_name, _newest_path = pending.pop()
+                result["recovered"].append(f"Would restore {newest_name} -> {target_name}")
+                target_exists = True
+            for _mt, sz, name, tmp_path in pending:
+                if sz == 0:
+                    result["recovered"].append(f"Would remove empty {name} ({target_name} intact)")
+                elif not arch1_exists:
+                    result["recovered"].append(f"Would move {name} -> {arch1_path.name}")
+                    arch1_exists = True
+                else:
+                    try:
+                        lines = _read_non_empty_lines_nofollow(tmp_path)
+                    except OSError as exc:
+                        result["warnings"].append(f"Could not read {name}: {exc}")
+                        continue
+                    if not lines:
+                        result["recovered"].append(f"Would remove empty {name} ({target_name} intact)")
+                    else:
+                        result["recovered"].append(
+                            f"Would append {len(lines)} line(s) from {name} -> {target_name}"
+                        )
+            continue
+
+        try:
+            with file_lock(lock_path, timeout_sec=_JSONL_LOCK_TIMEOUT_SEC) as have_lock:
+                if not have_lock:
+                    for _mt, _sz, name, _tp in items:
+                        result["warnings"].append(
+                            f"Timed out acquiring lock {lock_path.name} to recover {name}"
+                        )
+                    continue
+                if is_link_or_junction(base_dir) or is_link_or_junction(target_path):
+                    for _mt, _sz, name, _tp in items:
+                        result["warnings"].append(
+                            f"Refusing to recover {name}: symlink/junction at {target_name}"
+                        )
+                    continue
+                if target_path.exists() and not target_path.is_file():
+                    for _mt, _sz, name, _tp in items:
+                        result["warnings"].append(
+                            f"Refusing to recover {name}: target {target_name} is not a regular file"
+                        )
+                    continue
+
+                live_items: list[tuple[int, int, str, Path]] = []
+                for mt, _sz, name, tmp_path in items:
+                    if is_link_or_junction(tmp_path):
+                        result["warnings"].append(f"Skipped symlink/junction rotation temp: {name}")
+                        continue
+                    try:
+                        st = os.lstat(str(tmp_path))
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        result["warnings"].append(f"Could not inspect {name}: {exc}")
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        result["warnings"].append(f"Skipped non-regular rotation temp: {name}")
+                        continue
+                    live_items.append((mt, st.st_size, name, tmp_path))
+
+                if not live_items:
+                    continue
+
+                if not target_path.exists():
+                    _mt, _sz, newest_name, newest_path = live_items.pop()
+                    try:
+                        replace_with_retry(
+                            newest_path,
+                            target_path,
+                            attempts=_ROTATE_REPLACE_ATTEMPTS,
+                            base_sleep_sec=_ROTATE_REPLACE_BASE_SLEEP_SEC,
+                        )
+                        result["recovered"].append(f"Restored {newest_name} -> {target_name}")
+                    except OSError as exc:
+                        result["warnings"].append(
+                            f"Could not restore {newest_name} -> {target_name}: {exc}"
+                        )
+                        continue
+
+                for _mt, sz, name, tmp_path in live_items:
+                    if sz == 0:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                            result["recovered"].append(f"Removed empty {name} ({target_name} intact)")
+                        except OSError as exc:
+                            result["warnings"].append(f"Could not remove empty {name}: {exc}")
+                        continue
+
+                    if not is_link_or_junction(arch1_path) and not arch1_path.exists():
+                        try:
+                            replace_with_retry(
+                                tmp_path,
+                                arch1_path,
+                                attempts=_ROTATE_REPLACE_ATTEMPTS,
+                                base_sleep_sec=_ROTATE_REPLACE_BASE_SLEEP_SEC,
+                            )
+                            result["recovered"].append(f"Moved {name} -> {arch1_path.name}")
+                            continue
+                        except OSError as exc:
+                            result["warnings"].append(
+                                f"Could not move {name} -> {arch1_path.name} ({exc}); falling back to append"
+                            )
+
+                    try:
+                        lines = _read_non_empty_lines_nofollow(tmp_path)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        result["warnings"].append(f"Could not read {name}: {exc}")
+                        continue
+
+                    if not lines:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                            result["recovered"].append(f"Removed empty {name} ({target_name} intact)")
+                        except OSError as exc:
+                            result["warnings"].append(f"Could not remove empty {name}: {exc}")
+                        continue
+
+                    try:
+                        with _open_jsonl_append_nofollow(target_path) as wf:
+                            wf.seek(0, os.SEEK_END)
+                            size = wf.tell()
+                            if size > 0:
+                                wf.seek(size - 1, os.SEEK_SET)
+                                if wf.read(1) != b"\n":
+                                    wf.write(b"\n")
+                                wf.seek(0, os.SEEK_END)
+                            wf.writelines(lines)
+                            wf.flush()
+                    except OSError as exc:
+                        result["warnings"].append(
+                            f"Could not append {name} -> {target_name}: {exc}"
+                        )
+                        continue
+
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        result["warnings"].append(
+                            f"Appended {name} -> {target_name} but could not unlink {name}: {exc}"
+                        )
+                    result["recovered"].append(
+                        f"Appended {len(lines)} line(s) from {name} -> {target_name}"
+                    )
+        except (OSError, ValueError) as exc:
+            for _mt, _sz, name, _tp in items:
+                result["warnings"].append(f"Failed recovering {name}: {exc}")
+
+    return result
 
 
 def append_jsonl_locked(

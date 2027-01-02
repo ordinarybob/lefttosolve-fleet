@@ -8,6 +8,7 @@ transfer batches while `.oma/batch/` queues and submission credentials remain lo
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import inspect
 import json
@@ -26,10 +27,14 @@ from typing import Any, Protocol, runtime_checkable
 from .config import (
     CONFIG_FIELD_BOUNDS,
     FleetConfig,
+    _is_macos_system_link,
     _is_real_int,
     _safe_finite_float,
     derive_rss_cap_mb,
+    ensure_contained_path,
+    file_lock,
     is_link_or_junction,
+    is_unc_or_network_path,
     normalize_worker_id,
     redact_text_secrets,
     reject_json_constant,
@@ -69,6 +74,8 @@ class CompileResult:
     backend_name: str = "local"
     node_id: str = "local"
     olean_isolated_path: str | None = None
+    via_backend: str = ""
+    fallback_from: str = ""
 
 
 @dataclass
@@ -92,6 +99,8 @@ class VerifyResult:
     backend_name: str = "local"
     node_id: str = "local"
     transfer_batch: dict[str, Any] | None = None
+    via_backend: str = ""
+    fallback_from: str = ""
 
 
 @dataclass
@@ -469,6 +478,20 @@ def _validate_oma_check_verdict(oma_dir: Path, oma_sh: Path, proof_path: Path) -
     return True, ""
 
 
+def ancestor_stage_lock_path(cfg: FleetConfig, oma_dir: Path) -> Path:
+    """Return the per-checkout advisory lock path under `claims/` for temporary correction-ancestor staging."""
+    if is_unc_or_network_path(oma_dir):
+        canon = oma_dir
+    else:
+        try:
+            canon = oma_dir.resolve()
+        except (OSError, RuntimeError):
+            canon = oma_dir
+    key = os.path.normcase(os.path.abspath(str(canon)))
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return cfg.paths.claims_dir / f".ancestor_stage_{digest}.lock"
+
+
 def _extract_diagnostics(output: str) -> list[str]:
     return [line for line in output.splitlines() if _DIAG_RE.search(line)]
 
@@ -739,6 +762,7 @@ class LocalBackend:
                         timeout=eff_timeout_sec,
                         budget=eff_budget,
                         rss_cap_mb=rss_cap_mb,
+                        max_output_bytes=32 * 1024 * 1024,
                     )
                     out = (proc.stdout + "\n" + proc.stderr).strip()
                     rc = proc.returncode
@@ -948,69 +972,112 @@ class LocalBackend:
                             backend_name=self.name,
                         )
                     verdict_p.unlink(missing_ok=True)
-                temp_anc_created: list[Path] = []
+                from .config import atomic_write_bytes
+                from .lean_ops import correction_ancestor_ids, prerequisite_chain, read_oma_git_blob
+
                 try:
-                    from .config import atomic_write_bytes
-                    from .lean_ops import correction_ancestor_ids, prerequisite_chain, read_oma_git_blob
+                    root_id, _ = prerequisite_chain(req.problem_id)
+                    ancestors = correction_ancestor_ids(root_id)
+                except ValueError:
+                    ancestors = []
 
-                    try:
-                        root_id, _ = prerequisite_chain(req.problem_id)
-                        ancestors = correction_ancestor_ids(root_id)
-                    except ValueError:
-                        ancestors = []
-                    git_bin = self.cfg.tool_bin("git_bin", ("git",)) or "git"
-                    for anc_id in ancestors:
-                        rel_anc = f"statements/{anc_id}.lean"
+                temp_anc_created: list[Path] = []
+                anc_wait = 0.0
+                try:
+                    with ExitStack() as anc_stack:
+                        if ancestors:
+                            anc_lock_p = ancestor_stage_lock_path(self.cfg, req.oma_dir)
+                            if is_link_or_junction(anc_lock_p.parent) or is_link_or_junction(anc_lock_p):
+                                return VerifyResult(
+                                    exit_code=2,
+                                    elapsed_sec=round(time.monotonic() - t0, 2),
+                                    wait_sec=wait_sec,
+                                    output=f"ERROR: refusing symlink/junction ancestor staging lock: {anc_lock_p}",
+                                    backend_name=self.name,
+                                )
+                            anc_wait_t0 = time.monotonic()
+                            try:
+                                got_anc_lock = anc_stack.enter_context(
+                                    file_lock(anc_lock_p, timeout_sec=lock_timeout)
+                                )
+                            except ValueError as exc:
+                                return VerifyResult(
+                                    exit_code=2,
+                                    elapsed_sec=round(time.monotonic() - t0, 2),
+                                    wait_sec=wait_sec,
+                                    output=f"ERROR: {exc}",
+                                    backend_name=self.name,
+                                )
+                            anc_wait = time.monotonic() - anc_wait_t0
+                            wait_sec = round(wait_sec + anc_wait, 2)
+                            if not got_anc_lock:
+                                return VerifyResult(
+                                    exit_code=124,
+                                    elapsed_sec=0.0,
+                                    wait_sec=wait_sec,
+                                    output=(
+                                        f"ANCESTOR_STAGE_LOCK_TIMEOUT: could not acquire ancestor staging lock "
+                                        f"for {req.oma_dir} within {lock_timeout:.0f}s"
+                                    ),
+                                    backend_name=self.name,
+                                )
                         try:
-                            anc_path = ensure_contained_path(
-                                req.oma_dir / rel_anc,
-                                req.oma_dir / "statements",
-                                allow_missing=True,
+                            if ancestors:
+                                git_bin = self.cfg.tool_bin("git_bin", ("git",)) or "git"
+                                for anc_id in ancestors:
+                                    rel_anc = f"statements/{anc_id}.lean"
+                                    try:
+                                        anc_path = ensure_contained_path(
+                                            req.oma_dir / rel_anc,
+                                            req.oma_dir / "statements",
+                                            allow_missing=True,
+                                        )
+                                    except ValueError:
+                                        continue
+                                    if is_link_or_junction(anc_path.parent) or is_link_or_junction(anc_path):
+                                        continue
+                                    try:
+                                        if anc_path.is_file() and anc_path.stat().st_size > 0:
+                                            continue
+                                    except OSError:
+                                        continue
+                                    raw_anc = read_oma_git_blob(
+                                        req.oma_dir,
+                                        rel_anc,
+                                        git_bin=git_bin,
+                                        fallback_dirs=[self.cfg.paths.oma_root],
+                                    )
+                                    if raw_anc:
+                                        anc_path.parent.mkdir(parents=True, exist_ok=True)
+                                        atomic_write_bytes(anc_path, raw_anc)
+                                        temp_anc_created.append(anc_path)
+
+                            proc = run_managed_subprocess(
+                                [bash, str(oma_sh), action, req.problem_id],
+                                cwd=req.oma_dir,
+                                env=env,
+                                timeout=eff_timeout_sec,
+                                budget=eff_budget,
+                                rss_cap_mb=rss_cap_mb,
+                                max_output_bytes=32 * 1024 * 1024,
                             )
-                        except ValueError:
-                            continue
-                        if is_link_or_junction(anc_path.parent) or is_link_or_junction(anc_path):
-                            continue
-                        try:
-                            if anc_path.is_file() and anc_path.stat().st_size > 0:
-                                continue
-                        except OSError:
-                            continue
-                        raw_anc = read_oma_git_blob(
-                            req.oma_dir,
-                            rel_anc,
-                            git_bin=git_bin,
-                            fallback_dirs=[self.cfg.paths.oma_root],
-                        )
-                        if raw_anc:
-                            anc_path.parent.mkdir(parents=True, exist_ok=True)
-                            atomic_write_bytes(anc_path, raw_anc)
-                            temp_anc_created.append(anc_path)
-
-                    proc = run_managed_subprocess(
-                        [bash, str(oma_sh), action, req.problem_id],
-                        cwd=req.oma_dir,
-                        env=env,
-                        timeout=eff_timeout_sec,
-                        budget=eff_budget,
-                        rss_cap_mb=rss_cap_mb,
-                    )
-                    out = (proc.stdout + "\n" + proc.stderr).strip()
-                    rc = proc.returncode
-                    if proc.timed_out:
-                        out = f"VERIFY_TIMEOUT: oma.sh {action} exceeded {eff_timeout_sec}s\n{out}".strip()
-                    elif req.check_only and rc == 0:
-                        ok_v, v_err = _validate_oma_check_verdict(req.oma_dir, oma_sh, req.proof_path)
-                        if not ok_v:
-                            rc = 2
-                            out = f"{v_err}\n{out}".strip()
+                            out = (proc.stdout + "\n" + proc.stderr).strip()
+                            rc = proc.returncode
+                            if proc.timed_out:
+                                out = f"VERIFY_TIMEOUT: oma.sh {action} exceeded {eff_timeout_sec}s\n{out}".strip()
+                            elif req.check_only and rc == 0:
+                                ok_v, v_err = _validate_oma_check_verdict(req.oma_dir, oma_sh, req.proof_path)
+                                if not ok_v:
+                                    rc = 2
+                                    out = f"{v_err}\n{out}".strip()
+                        finally:
+                            for tp in temp_anc_created:
+                                try:
+                                    if not is_link_or_junction(tp):
+                                        tp.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
                 finally:
-                    for tp in temp_anc_created:
-                        try:
-                            if not is_link_or_junction(tp):
-                                tp.unlink(missing_ok=True)
-                        except OSError:
-                            pass
                     if not req.check_only:
                         normalize_batch_tsv_crlf(batch_dir)
             finally:
@@ -1018,7 +1085,7 @@ class LocalBackend:
 
         return VerifyResult(
             exit_code=rc,
-            elapsed_sec=round(time.monotonic() - t0, 2),
+            elapsed_sec=round(max(0.0, time.monotonic() - t0 - anc_wait), 2),
             wait_sec=wait_sec,
             output=out,
             backend_name=self.name,
@@ -1104,30 +1171,201 @@ _BUILTIN_BACKENDS: dict[str, str] = {
 _PLUGIN_PATH_LOCK = threading.Lock()
 
 
+def _plugin_path_has_link_component(path: Path) -> bool:
+    """Return True if any non-root ancestor or leaf component of `path` is a symlink or NTFS junction."""
+    path_cls = type(path)
+
+    def _walk(target: Path) -> bool:
+        parts = target.parts
+        if len(parts) <= 1:
+            return False
+        cur = path_cls(parts[0])
+        for part in parts[1:]:
+            if part in ("", "."):
+                continue
+            cur = cur / part
+            if part == "..":
+                continue
+            if _is_macos_system_link(cur):
+                continue
+            if is_link_or_junction(cur):
+                return True
+        return False
+
+    if path.is_absolute():
+        raw_abs = path
+    elif path.drive or path.root:
+        raw_abs = path_cls(os.path.abspath(os.fspath(path)))
+    else:
+        raw_abs = path_cls(os.path.abspath(".")) / path
+
+    if _walk(raw_abs):
+        return True
+    norm_abs = path_cls(os.path.normpath(os.fspath(raw_abs)))
+    if norm_abs != raw_abs and _walk(norm_abs):
+        return True
+    return False
+
+
+def _is_verified_user_private_group(gid: int) -> bool:
+    """Return True iff `gid` is a verified POSIX User Private Group exclusively for the current user."""
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if not callable(getuid) or not callable(getgid):
+        return False
+    try:
+        cur_uid = int(getuid())
+        cur_gid = int(getgid())
+        if int(gid) != cur_gid:
+            return False
+        import grp
+        import pwd
+
+        pw = pwd.getpwuid(cur_uid)
+        cur_user = str(getattr(pw, "pw_name", "") or "").strip()
+        if not cur_user:
+            return False
+        if getattr(pw, "pw_gid", cur_gid) != cur_gid:
+            return False
+        gr = grp.getgrgid(cur_gid)
+        gr_name = str(getattr(gr, "gr_name", "") or "").strip()
+        if gr_name != cur_user:
+            return False
+        members = {str(m).strip() for m in (getattr(gr, "gr_mem", ()) or ()) if str(m).strip()}
+        if not members.issubset({cur_user}):
+            return False
+        getpwall = getattr(pwd, "getpwall", None)
+        if callable(getpwall):
+            for entry in getpwall():
+                if getattr(entry, "pw_gid", None) == cur_gid and (
+                    getattr(entry, "pw_uid", None) != cur_uid
+                    or str(getattr(entry, "pw_name", "") or "").strip() != cur_user
+                ):
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _validate_workspace_plugin_dir(target_dir: Path | str, *, label: str) -> Path | None:
+    """Validate a workspace plugin directory (or `bin`/`Scripts` subdir) before exposing it."""
+    raw_s = os.fspath(target_dir)
+    if not raw_s or "\x00" in raw_s or is_unc_or_network_path(raw_s):
+        print(
+            f"[plugins] Refusing unsafe or network {label} directory: {target_dir}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    target_p = target_dir if isinstance(target_dir, Path) else Path(raw_s)
+    if not target_p.is_absolute():
+        abs_probe = os.path.abspath(raw_s)
+        if is_unc_or_network_path(abs_probe):
+            print(
+                f"[plugins] Refusing network-resolved {label} directory: {target_dir}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+    if _plugin_path_has_link_component(target_p):
+        print(
+            f"[plugins] Refusing symlink/junction {label} directory or ancestor: {target_dir}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    try:
+        st = os.lstat(target_p)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        print(
+            f"[plugins] Refusing unreadable {label} directory {target_dir}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    if os.name != "nt":
+        getuid = getattr(os, "getuid", None)
+        if callable(getuid) and st.st_uid != getuid():
+            print(
+                f"[plugins] Refusing {label} directory not owned by current user: {target_dir}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+        if st.st_mode & 0o002:
+            print(
+                f"[plugins] Refusing world-writable {label} directory "
+                f"({oct(stat.S_IMODE(st.st_mode))}): {target_dir}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+        if (st.st_mode & 0o020) and not _is_verified_user_private_group(st.st_gid):
+            print(
+                f"[plugins] Refusing group-writable {label} directory "
+                f"({oct(stat.S_IMODE(st.st_mode))}): {target_dir}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+    try:
+        resolved = target_p.resolve()
+    except (OSError, RuntimeError) as exc:
+        print(
+            f"[plugins] Refusing unresolvable {label} directory {target_dir}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    if is_unc_or_network_path(resolved) or len(resolved.parts) <= 1:
+        print(
+            f"[plugins] Refusing unsafe resolved {label} directory: {resolved}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    return resolved
+
+
 def _activate_workspace_plugins(plugins_dir: Path) -> None:
-    """Safely expose `<workspace>/plugins` on `sys.path` (and its `bin`/`Scripts` dirs on `PATH`)."""
-    if not plugins_dir.is_dir() or is_link_or_junction(plugins_dir):
+    """Safely expose `<workspace>/plugins` at the tail of `sys.path` (and its `bin`/`Scripts` dirs at the tail of `PATH`)."""
+    resolved_dir = _validate_workspace_plugin_dir(plugins_dir, label="plugins")
+    if resolved_dir is None:
         return
     with _PLUGIN_PATH_LOCK:
-        resolved = str(plugins_dir.resolve())
-        if resolved not in sys.path:
-            sys.path.insert(0, resolved)
+        resolved = str(resolved_dir)
+        norm_resolved = os.path.normcase(os.path.normpath(resolved))
+        existing_sp = {os.path.normcase(os.path.normpath(p)) for p in sys.path if p}
+        if resolved not in sys.path and norm_resolved not in existing_sp:
+            sys.path.append(resolved)
             importlib.invalidate_caches()
         cur_path = os.environ.get("PATH", "")
         path_parts = cur_path.split(os.pathsep) if cur_path else []
         norm_existing = {os.path.normcase(os.path.normpath(p)) for p in path_parts if p}
         additions: list[str] = []
+        base_dir = plugins_dir if isinstance(plugins_dir, Path) else Path(os.fspath(plugins_dir))
         for sub in ("bin", "Scripts"):
-            sdir = plugins_dir / sub
-            if not sdir.is_dir() or is_link_or_junction(sdir):
+            sdir = base_dir / sub
+            sresolved = _validate_workspace_plugin_dir(sdir, label=f"plugins/{sub}")
+            if sresolved is None:
                 continue
-            sres = str(sdir.resolve())
+            if not sresolved.is_relative_to(resolved_dir):
+                continue
+            sres = str(sresolved)
             key = os.path.normcase(os.path.normpath(sres))
             if key not in norm_existing:
                 additions.append(sres)
                 norm_existing.add(key)
         if additions:
-            os.environ["PATH"] = os.pathsep.join([*additions, *path_parts]) if path_parts else os.pathsep.join(additions)
+            os.environ["PATH"] = (
+                os.pathsep.join([*path_parts, *additions])
+                if path_parts
+                else os.pathsep.join(additions)
+            )
 
 
 def load_backend(cfg: FleetConfig, *, allow_plugins: bool | None = None) -> ComputeBackend:

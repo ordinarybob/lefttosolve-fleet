@@ -2721,6 +2721,57 @@ _SUBPROCESS_ONLY_PY_FILES: frozenset[str] = frozenset({
 })
 
 
+def _read_persisted_hygiene_state_readonly(cfg: FleetConfig) -> dict[str, Any]:
+    """Strictly read-only load of `claims/.hygiene_state.json` without creating lock files."""
+    claims_dir = cfg.paths.claims_dir
+    state_path = claims_dir / ".hygiene_state.json"
+    if (
+        is_link_or_junction(claims_dir)
+        or is_link_or_junction(state_path)
+        or not state_path.is_file()
+    ):
+        return {}
+    try:
+        with open_reg_file_nofollow(state_path) as fh:
+            raw = json.loads(
+                fh.read().decode("utf-8-sig", errors="replace"),
+                parse_constant=reject_json_constant,
+            )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _normalize_auth_waiting_pools(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and k.strip() and v is not None:
+            out[k] = copy.deepcopy(v)
+    return redact_mapping(out) if out else {}
+
+
+def _normalize_suppressed_workers(
+    raw: Any,
+    *,
+    persisted: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(k, str) and k.strip() and v is not None:
+                out[k] = copy.deepcopy(v)
+    elif isinstance(raw, list):
+        p_map = persisted if isinstance(persisted, dict) else {}
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                key = item.strip()
+                p_val = p_map.get(key)
+                out[key] = copy.deepcopy(p_val) if isinstance(p_val, dict) else {"suppressed": True}
+    return redact_mapping(out) if out else {}
+
+
 class FleetService:
     """Thread-safe service exposing audited `lts_fleet` engine operations for GUI & automation."""
 
@@ -2759,6 +2810,7 @@ class FleetService:
         self._harness_models_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._harness_models_inflight: set[str] = set()
         self._audit_swr_lock = threading.Lock()
+        self._audit_swr_gen = 0
         self._audit_swr_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
         self._audit_swr_inflight: set[tuple[str, int]] = set()
         self._swr_lock = threading.Lock()
@@ -2884,6 +2936,11 @@ class FleetService:
     def _invalidate_backend_health_cache(self) -> None:
         with self._backend_health_lock:
             self._backend_health_cache = None
+
+    def _invalidate_audit_swr_cache(self) -> None:
+        with self._audit_swr_lock:
+            self._audit_swr_gen += 1
+            self._audit_swr_cache.clear()
 
     def load_config(self, *, allow_corrupt: bool = False) -> FleetConfig:
         with self._lock:
@@ -3709,6 +3766,7 @@ class FleetService:
             self.config_path = cfg_p
             self._invalidate_backend_health_cache()
             self._invalidate_doctor_cache()
+            self._invalidate_audit_swr_cache()
             self._last_auto_recovery = None
             self._last_auto_recovery_error = ""
             self._run_passive_recovery()
@@ -3770,7 +3828,13 @@ class FleetService:
             self._backend_health_cache = (cache_key, time.monotonic(), copy.deepcopy(result))
         return result
 
-    def get_backend_health(self, *, force: bool = False, timeout_sec: float = 2.0) -> dict[str, Any]:
+    def get_backend_health(
+        self,
+        *,
+        force: bool = False,
+        timeout_sec: float = 2.0,
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
         """Run a bounded, exception-safe backend health check (caches local 12s, remote 15s)."""
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
             raise ValueError("timeout_sec must be a finite positive number.")
@@ -3778,21 +3842,32 @@ class FleetService:
         if not math.isfinite(tsec) or tsec <= 0.0:
             raise ValueError("timeout_sec must be a finite positive number.")
         tsec = min(_MAX_BACKEND_PROBE_TIMEOUT_SEC, tsec)
-        cfg = self.load_config(allow_corrupt=True)
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = self.load_config(allow_corrupt=True)
         return self._get_backend_health_for_cfg(cfg, force=force, timeout_sec=tsec)
 
-    def get_harnesses(self) -> dict[str, Any]:
+    def get_harnesses(self, *, expected_workspace: str | None = None) -> dict[str, Any]:
         """Read-only Tier-1 harness detection and active fleet harness list."""
-        cfg = self.load_config(allow_corrupt=True)
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = self.load_config(allow_corrupt=True)
         return {
             "harnesses": detect_installed_harnesses(cfg),
             "active_harnesses": cfg.active_harnesses(),
             "harness_models": discover_harness_models(cfg),
         }
 
-    def get_harness_models(self, *, refresh: bool = False) -> dict[str, Any]:
+    def get_harness_models(
+        self,
+        *,
+        refresh: bool = False,
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
         """Read-only local discovery of harness models and reasoning efforts."""
-        cfg = self.load_config(allow_corrupt=True)
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = self.load_config(allow_corrupt=True)
         return {
             "ok": True,
             "harnesses": discover_harness_models(cfg, refresh=bool(refresh)),
@@ -4199,9 +4274,16 @@ class FleetService:
         with self._lifecycle_lock:
             return stop_harness_overseer(cfg, h_clean, timeout_sec=tsec)
 
-    def get_pools_status(self, *, pool_name: str = "") -> dict[str, Any]:
+    def get_pools_status(
+        self,
+        *,
+        pool_name: str = "",
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
         """Strictly read-only runtime status for configured worker pools."""
-        cfg = self.load_config(allow_corrupt=True)
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = self.load_config(allow_corrupt=True)
         return pool_runtime_status(cfg, pool_name=pool_name)
 
     def start_pool(
@@ -4295,44 +4377,38 @@ class FleetService:
         snap = _probe_host_snapshot(max_age_sec=2.0)
         budget = compute_budget(cfg.aggressiveness, host=snap, overrides=cfg.data.get("resources"))
 
-        # Inspect hygiene snapshot + in-memory SWR audit cache strictly read-only.
+        # Inspect disk hygiene snapshot + in-memory SWR audit cache strictly read-only.
+        # Keep real disk hygiene metadata and age separate from SWR audit refreshes so
+        # stalled hygiene daemons and alerts are never masked by an in-memory audit refresh.
         now_ep = time.time()
         ws_key_ov = _norm_ws_key(cfg.paths.root)
         swr_key = (ws_key_ov, win)
-        snap_any = read_hygiene_snapshot(
+        disk_snap = read_hygiene_snapshot(
             cfg,
             max_age_sec=86400.0 * 365.0,
             expected_window_minutes=win,
         )
-        with self._audit_swr_lock:
-            swr_entry = self._audit_swr_cache.get(swr_key)
-        if swr_entry is not None:
-            swr_ts, swr_audit = swr_entry
-            disk_ts_probe = 0.0
-            if isinstance(snap_any, dict):
-                rts = snap_any.get("ts_epoch")
-                if _is_real_num(rts) and math.isfinite(float(rts)):
-                    disk_ts_probe = float(rts)
-            if swr_ts >= disk_ts_probe:
-                snap_any = swr_audit
-        snap_ts_epoch: float | None = None
-        snapshot_age_sec: float | None = None
-        snap_file_mtime: float | None = None
+        disk_snap_ts_epoch: float | None = None
+        disk_snapshot_age_sec: float | None = None
+        disk_snap_file_mtime: float | None = None
         try:
             sp = cfg.paths.hygiene_snapshot_file
             if sp.is_file() and not is_link_or_junction(sp):
-                snap_file_mtime = sp.stat().st_mtime
+                disk_snap_file_mtime = sp.stat().st_mtime
         except OSError:
-            snap_file_mtime = None
-        if swr_entry is not None and snap_any is swr_entry[1]:
-            snap_file_mtime = float(swr_entry[0])
-        if isinstance(snap_any, dict):
-            raw_ts = snap_any.get("ts_epoch")
-            if raw_ts is None and isinstance(snap_any.get("hygiene"), dict):
-                raw_ts = snap_any["hygiene"].get("ts_epoch")
-            if _is_real_num(raw_ts) and math.isfinite(float(raw_ts)) and float(raw_ts) <= now_ep + 60.0:
-                snap_ts_epoch = float(raw_ts)
-                snapshot_age_sec = round(max(0.0, now_ep - snap_ts_epoch), 1)
+            disk_snap_file_mtime = None
+        if isinstance(disk_snap, dict):
+            raw_disk_ts = disk_snap.get("ts_epoch")
+            if raw_disk_ts is None and isinstance(disk_snap.get("hygiene"), dict):
+                raw_disk_ts = disk_snap["hygiene"].get("ts_epoch")
+            if _is_real_num(raw_disk_ts) and math.isfinite(float(raw_disk_ts)) and float(raw_disk_ts) <= now_ep + 60.0:
+                disk_snap_ts_epoch = float(raw_disk_ts)
+                disk_snapshot_age_sec = round(max(0.0, now_ep - disk_snap_ts_epoch), 1)
+        disk_snap_hyg = (
+            disk_snap.get("hygiene")
+            if isinstance(disk_snap, dict) and isinstance(disk_snap.get("hygiene"), dict)
+            else {}
+        )
 
         cfg_mtime: float | None = None
         try:
@@ -4349,79 +4425,129 @@ class FleetService:
         cfg_be_provider = str(
             (cfg.data.get("backend") if isinstance(cfg.data.get("backend"), dict) else {}).get("provider") or "local"
         ).strip().lower() or "local"
+        cur_hyg_cfg_ver = _config_version_hash(cfg)
+        live_cooling_ids = sorted(str(x) for x in (cooldowns.get("cooling_worker_ids") or []))
+        live_pool_cds = (
+            sorted(str(k) for k in (cooldowns.get("pools") or {}).keys())
+            if isinstance(cooldowns.get("pools"), dict)
+            else []
+        )
 
-        snap_valid = False
-        snap_age_stale = False
-        if (
-            isinstance(snap_any, dict)
-            and snapshot_age_sec is not None
-            and snap_ts_epoch is not None
-            and "workers" in snap_any
-            and "fleet_flags" in snap_any
-            and int(snap_any.get("window_minutes", 20) or 20) == win
-        ):
-            snap_cfg_ver = snap_any.get("config_version")
-            if not (isinstance(snap_cfg_ver, str) and snap_cfg_ver) and isinstance(snap_any.get("hygiene"), dict):
-                snap_cfg_ver = snap_any["hygiene"].get("config_version")
-            cur_hyg_cfg_ver = _config_version_hash(cfg)
-            snap_be_provider = snap_any.get("backend_provider")
-            if not (isinstance(snap_be_provider, str) and snap_be_provider.strip()) and isinstance(
-                snap_any.get("hygiene"), dict
+        def _is_audit_snapshot_valid(
+            cand_snap: Any,
+            cand_ts_epoch: float | None,
+            cand_file_mtime: float | None,
+        ) -> bool:
+            if not (
+                isinstance(cand_snap, dict)
+                and cand_ts_epoch is not None
+                and "workers" in cand_snap
+                and "fleet_flags" in cand_snap
+                and int(cand_snap.get("window_minutes", 20) or 20) == win
             ):
-                snap_be_provider = snap_any["hygiene"].get("backend_provider")
-            if isinstance(snap_be_provider, str) and snap_be_provider.strip():
-                backend_changed = snap_be_provider.strip().lower() != cfg_be_provider
+                return False
+            cand_cfg_ver = cand_snap.get("config_version")
+            if not (isinstance(cand_cfg_ver, str) and cand_cfg_ver) and isinstance(cand_snap.get("hygiene"), dict):
+                cand_cfg_ver = cand_snap["hygiene"].get("config_version")
+            cand_be_provider = cand_snap.get("backend_provider")
+            if not (isinstance(cand_be_provider, str) and cand_be_provider.strip()) and isinstance(
+                cand_snap.get("hygiene"), dict
+            ):
+                cand_be_provider = cand_snap["hygiene"].get("backend_provider")
+            if isinstance(cand_be_provider, str) and cand_be_provider.strip():
+                backend_changed = cand_be_provider.strip().lower() != cfg_be_provider
             elif ":" in cfg_be_provider:
                 # Plugin specs (`module:Class`) emit a short runtime `backend.name` (e.g. `custom_plugin`);
                 # config_version/config_mtime_ns already detect config switches, while a built-in name flags mismatch.
-                snap_be_name = str(snap_any.get("backend") or "").strip().lower()
-                backend_changed = snap_be_name in ("local", "ssh", "http", "hybrid")
+                cand_be_name = str(cand_snap.get("backend") or "").strip().lower()
+                backend_changed = cand_be_name in ("local", "ssh", "http", "hybrid")
             else:
                 backend_changed = (
-                    isinstance(snap_any.get("backend"), str)
-                    and snap_any["backend"].strip().lower() != cfg_be_provider
+                    isinstance(cand_snap.get("backend"), str)
+                    and cand_snap["backend"].strip().lower() != cfg_be_provider
                 )
             cfg_changed = bool(
-                (isinstance(snap_cfg_ver, str) and snap_cfg_ver and snap_cfg_ver not in (cfg_ver, cur_hyg_cfg_ver))
-                or (cfg_mtime is not None and cfg_mtime > snap_ts_epoch + 0.01)
-                or (cfg_mtime is not None and snap_file_mtime is not None and cfg_mtime > snap_file_mtime + 0.01)
+                (isinstance(cand_cfg_ver, str) and cand_cfg_ver and cand_cfg_ver not in (cfg_ver, cur_hyg_cfg_ver))
+                or (cfg_mtime is not None and cfg_mtime > cand_ts_epoch + 0.01)
+                or (cfg_mtime is not None and cand_file_mtime is not None and cfg_mtime > cand_file_mtime + 0.01)
                 or backend_changed
                 or (
-                    isinstance(snap_any.get("host"), dict)
-                    and str(snap_any["host"].get("aggressiveness") or "").strip().lower()
+                    isinstance(cand_snap.get("host"), dict)
+                    and str(cand_snap["host"].get("aggressiveness") or "").strip().lower()
                     not in ("", str(cfg.aggressiveness or "").strip().lower())
                 )
             )
-            snap_halt = snap_any.get("halt") if isinstance(snap_any.get("halt"), dict) else {}
+            cand_halt = cand_snap.get("halt") if isinstance(cand_snap.get("halt"), dict) else {}
             halt_changed = bool(
-                bool(snap_any.get("paused", False)) != bool(live_paused)
-                or bool(snap_halt.get("paused", False)) != bool(live_halt.get("paused", False))
-                or bool(snap_halt.get("project_paused", False)) != bool(live_halt.get("project_paused", False))
-                or bool(snap_halt.get("blocked_external", False)) != bool(live_halt.get("blocked_external", False))
-                or str(snap_any.get("blocked_external") or "") != str(live_ext or "")
+                bool(cand_snap.get("paused", False)) != bool(live_paused)
+                or bool(cand_halt.get("paused", False)) != bool(live_halt.get("paused", False))
+                or bool(cand_halt.get("project_paused", False)) != bool(live_halt.get("project_paused", False))
+                or bool(cand_halt.get("blocked_external", False)) != bool(live_halt.get("blocked_external", False))
+                or str(cand_snap.get("blocked_external") or "") != str(live_ext or "")
             )
-            snap_cds = snap_any.get("cooldowns") if isinstance(snap_any.get("cooldowns"), dict) else {}
-            snap_cooling_ids = sorted(str(x) for x in (snap_cds.get("cooling_worker_ids") or []))
-            live_cooling_ids = sorted(str(x) for x in (cooldowns.get("cooling_worker_ids") or []))
-            snap_pool_cds = sorted(str(k) for k in (snap_cds.get("pools") or {}).keys()) if isinstance(snap_cds.get("pools"), dict) else []
-            live_pool_cds = sorted(str(k) for k in (cooldowns.get("pools") or {}).keys()) if isinstance(cooldowns.get("pools"), dict) else []
-            cooldowns_changed = (snap_cooling_ids != live_cooling_ids) or (snap_pool_cds != live_pool_cds)
-            if not (cfg_changed or halt_changed or cooldowns_changed):
-                snap_valid = True
-                snap_age_stale = snapshot_age_sec >= _HYGIENE_SNAPSHOT_FRESH_SEC
+            cand_cds = cand_snap.get("cooldowns") if isinstance(cand_snap.get("cooldowns"), dict) else {}
+            cand_cooling_ids = sorted(str(x) for x in (cand_cds.get("cooling_worker_ids") or []))
+            cand_pool_cds = (
+                sorted(str(k) for k in (cand_cds.get("pools") or {}).keys())
+                if isinstance(cand_cds.get("pools"), dict)
+                else []
+            )
+            cooldowns_changed = (cand_cooling_ids != live_cooling_ids) or (cand_pool_cds != live_pool_cds)
+            return not (cfg_changed or halt_changed or cooldowns_changed)
 
-        snap_hyg = (
-            snap_any.get("hygiene")
-            if isinstance(snap_any, dict) and isinstance(snap_any.get("hygiene"), dict)
-            else {}
+        disk_snap_valid = _is_audit_snapshot_valid(disk_snap, disk_snap_ts_epoch, disk_snap_file_mtime)
+        disk_snap_age_stale = bool(
+            disk_snap_valid
+            and disk_snapshot_age_sec is not None
+            and disk_snapshot_age_sec >= _HYGIENE_SNAPSHOT_FRESH_SEC
         )
+
+        with self._audit_swr_lock:
+            swr_entry = self._audit_swr_cache.get(swr_key)
+        swr_valid = False
+        swr_ts_epoch: float | None = None
+        swr_age_sec: float | None = None
+        swr_audit_cand: dict[str, Any] | None = None
+        if swr_entry is not None:
+            swr_ts_raw, raw_swr_audit = swr_entry
+            if isinstance(raw_swr_audit, dict):
+                raw_swr_ts = raw_swr_audit.get("ts_epoch", swr_ts_raw)
+                if _is_real_num(raw_swr_ts) and math.isfinite(float(raw_swr_ts)) and float(raw_swr_ts) <= now_ep + 60.0:
+                    cand_swr_ts = float(raw_swr_ts)
+                    if _is_audit_snapshot_valid(raw_swr_audit, cand_swr_ts, float(swr_ts_raw)):
+                        swr_valid = True
+                        swr_ts_epoch = cand_swr_ts
+                        swr_age_sec = round(max(0.0, now_ep - cand_swr_ts), 1)
+                        swr_audit_cand = raw_swr_audit
+
+        audit_snap: dict[str, Any] | None = None
+        audit_snap_age_sec: float | None = None
+        audit_from_swr = False
+        audit_age_stale = False
+        if (
+            swr_valid
+            and swr_audit_cand is not None
+            and swr_ts_epoch is not None
+            and (not disk_snap_valid or disk_snap_ts_epoch is None or swr_ts_epoch > disk_snap_ts_epoch)
+        ):
+            audit_snap = swr_audit_cand
+            audit_snap_age_sec = swr_age_sec
+            audit_from_swr = True
+            audit_age_stale = bool(swr_age_sec is not None and swr_age_sec >= _HYGIENE_SNAPSHOT_FRESH_SEC)
+        elif disk_snap_valid and isinstance(disk_snap, dict):
+            audit_snap = disk_snap
+            audit_snap_age_sec = disk_snapshot_age_sec
+            audit_from_swr = False
+            audit_age_stale = disk_snap_age_stale
+
         used_snapshot = False
+        used_disk_snapshot = False
         audit: dict[str, Any] | None = None
-        if snap_valid and isinstance(snap_any, dict):
-            audit = copy.deepcopy(snap_any)
+        if audit_snap is not None:
+            audit = copy.deepcopy(audit_snap)
             audit.pop("hygiene", None)
             audit["from_snapshot"] = True
-            audit["snapshot_age_sec"] = snapshot_age_sec
+            audit["snapshot_age_sec"] = audit_snap_age_sec
             audit["halt"] = live_halt
             audit["blocked_external"] = live_ext
             audit["paused"] = live_paused
@@ -4548,34 +4674,54 @@ class FleetService:
                 audit["host"]["ram_used_pct"] = snap.ram_used_pct
                 audit["host"]["load_1m"] = snap.load_1m
             used_snapshot = True
+            used_disk_snapshot = not audit_from_swr
 
         backend_health = self._get_backend_health_for_cfg(cfg, timeout_sec=2.0, allow_stale=True)
 
         if audit is None:
             audit = run_audit(cfg, window_minutes=win, host=snap, read_only=True)
-        elif snap_age_stale and not self._shutdown_event.is_set():
+        elif audit_age_stale and not self._shutdown_event.is_set():
             audit["audit_stale"] = True
             should_swr = False
+            swr_gen = 0
             with self._audit_swr_lock:
                 if swr_key not in self._audit_swr_inflight:
                     self._audit_swr_inflight.add(swr_key)
+                    swr_gen = self._audit_swr_gen
                     should_swr = True
             if should_swr:
                 cfg_swr = cfg
                 snap_swr = snap
+                cfg_ver_swr = cfg_ver
+                be_prov_swr = cfg_be_provider
+
                 def _refresh_audit_swr() -> None:
                     try:
                         if self._shutdown_event.is_set() or not cfg_swr.paths.claims_dir.is_dir():
+                            return
+                        with self._audit_swr_lock:
+                            if self._audit_swr_gen != swr_gen or self._shutdown_event.is_set():
+                                return
+                        start_ts = time.time()
+                        start_cfg_ver = _config_version(cfg_swr.config_path)
+                        if start_cfg_ver != cfg_ver_swr:
                             return
                         fresh_audit = run_audit(cfg_swr, window_minutes=win, host=snap_swr, read_only=True)
                         if self._shutdown_event.is_set() or not cfg_swr.paths.claims_dir.is_dir():
                             return
                         if isinstance(fresh_audit, dict):
-                            fresh_ts = time.time()
-                            fresh_audit["ts_epoch"] = fresh_ts
+                            if _config_version(cfg_swr.config_path) != start_cfg_ver:
+                                return
+                            fresh_audit["ts_epoch"] = start_ts
                             fresh_audit["window_minutes"] = win
+                            fresh_audit["config_version"] = start_cfg_ver
+                            fresh_audit["backend_provider"] = be_prov_swr
                             with self._audit_swr_lock:
-                                self._audit_swr_cache[swr_key] = (fresh_ts, fresh_audit)
+                                if (
+                                    self._audit_swr_gen == swr_gen
+                                    and not self._shutdown_event.is_set()
+                                ):
+                                    self._audit_swr_cache[swr_key] = (start_ts, fresh_audit)
                     except Exception:
                         pass
                     finally:
@@ -4762,9 +4908,9 @@ class FleetService:
         if not hyg_enabled and not hyg_running:
             hyg_status = "disabled"
         elif hyg_running:
-            if snapshot_age_sec is not None and snapshot_age_sec <= max(120.0, hyg_interval * 3.0):
+            if disk_snapshot_age_sec is not None and disk_snapshot_age_sec <= max(120.0, hyg_interval * 3.0):
                 hyg_status = "healthy"
-            elif snapshot_age_sec is not None:
+            elif disk_snapshot_age_sec is not None:
                 hyg_status = "stale"
             else:
                 hyg_status = "starting"
@@ -4911,38 +5057,66 @@ class FleetService:
                 w_metrics.setdefault("unclosed_partial_total", int(wv.get("unclosed_partial_total", 0) or 0))
                 w_metrics["reductions_total"] = int(wv.get("reductions_total", 0) or 0)
 
-        if snap_valid:
-            raw_tick_errors = snap_hyg.get("tick_errors")
+        persisted_hyg_state: dict[str, Any] | None = None
+
+        def _get_persisted_hyg_state() -> dict[str, Any]:
+            nonlocal persisted_hyg_state
+            if persisted_hyg_state is None:
+                persisted_hyg_state = _read_persisted_hygiene_state_readonly(cfg)
+            return persisted_hyg_state
+
+        if disk_snap_valid:
+            raw_tick_errors = disk_snap_hyg.get("tick_errors")
             last_tick_errors = dict(raw_tick_errors) if isinstance(raw_tick_errors, dict) else {}
-            raw_soundness_alerts = snap_hyg.get("soundness_alerts")
+            raw_soundness_alerts = disk_snap_hyg.get("soundness_alerts")
             soundness_alert_count = len(raw_soundness_alerts) if isinstance(raw_soundness_alerts, list) else 0
-            raw_hyg_warnings = snap_hyg.get("warnings")
+            raw_hyg_warnings = disk_snap_hyg.get("warnings")
             hyg_warning_count = len(raw_hyg_warnings) if isinstance(raw_hyg_warnings, list) else 0
-            orphan_info = snap_hyg.get("orphan_guard") if isinstance(snap_hyg.get("orphan_guard"), dict) else {}
+            orphan_info = disk_snap_hyg.get("orphan_guard") if isinstance(disk_snap_hyg.get("orphan_guard"), dict) else {}
             orphan_flagged_count = len(orphan_info.get("flagged") or []) if isinstance(orphan_info.get("flagged"), list) else 0
-            hyg_last_ts = str(snap_hyg.get("tick_ts") or "")
+            hyg_last_ts = str(disk_snap_hyg.get("tick_ts") or "")
+            if "auth_waiting_pools" in disk_snap_hyg:
+                auth_waiting_pools = _normalize_auth_waiting_pools(disk_snap_hyg.get("auth_waiting_pools"))
+            else:
+                auth_waiting_pools = _normalize_auth_waiting_pools(_get_persisted_hyg_state().get("auth_waiting_pools"))
+            if "suppressed_workers" in disk_snap_hyg:
+                raw_sup = disk_snap_hyg.get("suppressed_workers")
+                persisted_sup = (
+                    _get_persisted_hyg_state().get("suppressed_workers")
+                    if isinstance(raw_sup, list) and raw_sup
+                    else None
+                )
+                suppressed_workers = _normalize_suppressed_workers(raw_sup, persisted=persisted_sup)
+            else:
+                suppressed_workers = _normalize_suppressed_workers(_get_persisted_hyg_state().get("suppressed_workers"))
         else:
             last_tick_errors = {}
             soundness_alert_count = 0
             hyg_warning_count = 0
             orphan_flagged_count = 0
             hyg_last_ts = ""
+            p_hyg = _get_persisted_hyg_state()
+            auth_waiting_pools = _normalize_auth_waiting_pools(p_hyg.get("auth_waiting_pools"))
+            suppressed_workers = _normalize_suppressed_workers(p_hyg.get("suppressed_workers"))
         hygiene_summary = {
             "enabled": hyg_enabled,
             "running": hyg_running,
-            "snapshot_age_sec": snapshot_age_sec if snap_valid else None,
+            "snapshot_age_sec": disk_snapshot_age_sec if disk_snap_valid else None,
             "status": (
                 "disabled"
                 if (not hyg_enabled and not hyg_running)
-                else ("stale" if (hyg_running and snap_age_stale) else hyg_status)
+                else ("stale" if (hyg_running and disk_snap_age_stale) else hyg_status)
             ),
-            "stale": (hyg_status == "stale") or (hyg_running and (snap_age_stale or (not snap_valid and snapshot_age_sec is not None))),
-            "used_snapshot": used_snapshot,
+            "stale": (hyg_status == "stale")
+            or (hyg_running and (disk_snap_age_stale or (not disk_snap_valid and disk_snapshot_age_sec is not None))),
+            "used_snapshot": used_disk_snapshot,
             "last_tick_ts": hyg_last_ts,
             "last_tick_errors": last_tick_errors,
             "error_count": len(last_tick_errors),
             "alert_count": soundness_alert_count + orphan_flagged_count,
             "warning_count": hyg_warning_count,
+            "auth_waiting_pools": auth_waiting_pools,
+            "suppressed_workers": suppressed_workers,
         }
         ov_rt = overseer_runtime_status(cfg)
         feeds = build_overview_feeds(
@@ -5107,8 +5281,16 @@ class FleetService:
             "state": state,
         }
 
-    def get_daemon_log(self, name: str, *, max_lines: int = 120) -> dict[str, Any]:
-        cfg = self.load_config(allow_corrupt=True)
+    def get_daemon_log(
+        self,
+        name: str,
+        *,
+        max_lines: int = 120,
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = self.load_config(allow_corrupt=True)
         safe_name = normalize_worker_id(name, allow_empty=False)
         pool_log_names = {
             f"pool_{str(p.get('name') or 'default').strip().lower()}_{w}"
@@ -5169,9 +5351,12 @@ class FleetService:
         *,
         tail_kb: int = 128,
         max_entries: int = 80,
+        expected_workspace: str | None = None,
     ) -> dict[str, Any]:
         """Strictly read-only live session transcript for a solver or overseer side-rail feed."""
-        cfg = self.load_config(allow_corrupt=True)
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = self.load_config(allow_corrupt=True)
         return read_feed_transcript(cfg, feed_id, tail_kb=tail_kb, max_entries=max_entries)
 
     def start_daemons(self, *, only: str = "all", expected_workspace: str | None = None) -> dict[str, Any]:
@@ -5368,8 +5553,16 @@ class FleetService:
         # Run post_inbox_message (and any synchronous nudge hook) outside self._lock
         return post_inbox_message(cfg, w, msg, severity=sev)
 
-    def get_worker_inbox(self, worker: str, *, unread_only: bool = False) -> dict[str, Any]:
-        cfg = self.load_config(allow_corrupt=True)
+    def get_worker_inbox(
+        self,
+        worker: str,
+        *,
+        unread_only: bool = False,
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace)
+            cfg = self.load_config(allow_corrupt=True)
         w = normalize_worker_id(worker, allow_empty=False)
         return {"worker": w, "messages": read_inbox(cfg, w, unread_only=bool(unread_only))}
 
@@ -5451,6 +5644,7 @@ class FleetService:
                         except Exception:
                             pass
             self._invalidate_backend_health_cache()
+            self._invalidate_audit_swr_cache()
 
         started: list[dict[str, Any]] = []
         if auto_start:
@@ -5630,13 +5824,20 @@ class FleetService:
             "max_workers": MAX_WORKERS,
         }
 
-    def get_doctor(self, *, elan_home: str = "", force: bool = False) -> dict[str, Any]:
+    def get_doctor(
+        self,
+        *,
+        elan_home: str = "",
+        force: bool = False,
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
         """Run doctor diagnostics with short TTL caching and singleflight coalescing."""
         errs: dict[str, str] = {}
         clean_elan = _clean_path_str(elan_home, "elan_home", errs) if elan_home else ""
         if errs:
             raise ValueError(errs["elan_home"])
         with self._lock:
+            self._assert_workspace_locked(expected_workspace)
             cfg_path = self.config_path
             pinned_cfg = FleetConfig.load(explicit_path=cfg_path, allow_corrupt=True)
         cfg_key = (
@@ -6097,6 +6298,14 @@ class FleetService:
                 cand_elan, _ = _resolve_candidate_elan_home(raw_elan)
                 explicit_elan_home = cand_elan or raw_elan
 
+        force_overwrite_corrupt = False
+        for fkey in ("force_overwrite_corrupt", "replace_corrupt_config"):
+            if fkey in params and params[fkey] is not None:
+                if not isinstance(params[fkey], bool):
+                    errs[fkey] = "Must be a boolean."
+                elif params[fkey]:
+                    force_overwrite_corrupt = True
+
         if errs:
             raise ValueError("; ".join(f"{k}: {v}" for k, v in errs.items()))
 
@@ -6178,6 +6387,42 @@ class FleetService:
                     "Target workspace already has a running provisioning job.",
                     code="provision_running",
                 )
+            preserve_corrupt_primary = False
+            if base_cfg.load_error:
+                # Attempt lossless restoration from a validated .bak (preserving .corrupt.<ts>)
+                # before applying defaults or overwriting fleet.config.json.
+                rec_rep = recover_interrupted_workspace(
+                    base_cfg,
+                    dry_run=False,
+                    repair_corrupt_config=True,
+                )
+                if isinstance(rec_rep, dict) and rec_rep.get("skipped") and rec_rep.get("reason") == "provision_in_progress":
+                    raise ConflictError(
+                        "Target workspace already has a running provisioning job.",
+                        code="provision_running",
+                    )
+                base_cfg = FleetConfig.load(explicit_path=target_cfg_p, allow_corrupt=True)
+                if _norm_ws_key(base_cfg.paths.root) != _norm_ws_key(t_parent) and not base_cfg.is_trusted_for_plugins():
+                    raise ValueError(
+                        f"Refusing untrusted workspace_dir redirect from '{t_parent}' to '{base_cfg.paths.root}'."
+                    )
+                if need_switch and _is_provision_lock_live(base_cfg)[0]:
+                    raise ConflictError(
+                        "Target workspace already has a running provisioning job.",
+                        code="provision_running",
+                    )
+                if not base_cfg.load_error:
+                    self._invalidate_backend_health_cache()
+                    self._invalidate_doctor_cache()
+                    self._invalidate_audit_swr_cache()
+                elif not force_overwrite_corrupt:
+                    raise ValueError(
+                        f"Refusing to overwrite corrupt {target_cfg_p.name}: {base_cfg.load_error}. "
+                        f"Fix the JSON, restore {target_cfg_p.name}.bak, or confirm replacement "
+                        "(force_overwrite_corrupt=true)."
+                    )
+                else:
+                    preserve_corrupt_primary = True
             base_data = _sanitize_baseline_config(base_cfg.data)
             if not base_cfg.is_trusted_for_plugins():
                 base_data.pop("workspace_dir", None)
@@ -6314,6 +6559,20 @@ class FleetService:
 
             if (not backend_uses_local_compute(validated_data)) and not skip_cache_supplied:
                 skip_cache = True
+
+            # Preserve unrecoverable corrupt config bytes before provisioning overwrites them
+            if preserve_corrupt_primary and target_cfg_p.is_file() and not is_link_or_junction(target_cfg_p):
+                ts_tag = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                corrupt_copy = target_cfg_p.with_name(f"{target_cfg_p.name}.corrupt.{ts_tag}")
+                if corrupt_copy.exists():
+                    corrupt_copy = target_cfg_p.with_name(
+                        f"{target_cfg_p.name}.corrupt.{ts_tag}.{uuid.uuid4().hex[:6]}"
+                    )
+                if not is_link_or_junction(corrupt_copy):
+                    try:
+                        atomic_write_bytes(corrupt_copy, target_cfg_p.read_bytes(), mode=0o600)
+                    except OSError:
+                        pass
 
             # 3. Defer switching `self.config_path` and creating target dir until provisioning succeeds
             prev_config_path = self.config_path
@@ -6652,6 +6911,7 @@ class FleetService:
                         if is_current:
                             self._invalidate_backend_health_cache()
                             self._invalidate_doctor_cache()
+                            self._invalidate_audit_swr_cache()
                 except Exception as exc:
                     if cancel_ev.is_set():
                         with self._prov_lock:
@@ -6770,10 +7030,20 @@ class FleetService:
             "result": copy.deepcopy(self._prov_job["result"]),
         }
 
-    def get_provision_job(self, *, since: int = 0) -> dict[str, Any]:
+    def get_provision_job(
+        self,
+        *,
+        since: int = 0,
+        expected_workspace: str | None = None,
+    ) -> dict[str, Any]:
         if isinstance(since, bool):
             raise ValueError("since must be an integer.")
         req_since = max(0, int(since))
+        if expected_workspace is not None:
+            with self._lock:
+                self._assert_workspace_locked(expected_workspace)
+                with self._prov_lock:
+                    return self._get_provision_job_locked(req_since)
         with self._prov_lock:
             return self._get_provision_job_locked(req_since)
 
@@ -6866,6 +7136,7 @@ class FleetService:
             if not dry_run:
                 self._invalidate_backend_health_cache()
                 self._invalidate_doctor_cache()
+                self._invalidate_audit_swr_cache()
                 self._invalidate_cargo_ready_cache()
             return rep
 
@@ -7120,7 +7391,9 @@ class FleetService:
                 cfg = FleetConfig.load(explicit_path=self.config_path, allow_corrupt=False)
                 generate_ready_prompts(cfg)
         else:
-            cfg = self.load_config(allow_corrupt=True)
+            with self._lock:
+                self._assert_workspace_locked(expected_workspace)
+                cfg = self.load_config(allow_corrupt=True)
 
         ready_dir = cfg.paths.ready_prompts_dir
         prompts_root = ready_dir.parent
@@ -7213,8 +7486,9 @@ class FleetService:
             "solvers": solvers,
         }
 
-    def get_settings(self) -> dict[str, Any]:
+    def get_settings(self, *, expected_workspace: str | None = None) -> dict[str, Any]:
         with self._lock:
+            self._assert_workspace_locked(expected_workspace)
             cfg = self.load_config(allow_corrupt=True)
             cfg_ver = _config_version(cfg.config_path)
             has_config = cfg.config_path.is_file()
@@ -7405,6 +7679,7 @@ class FleetService:
                 backup_written = bool(_backup_and_write_config_locked(cfg))
                 self._invalidate_backend_health_cache()
                 self._invalidate_doctor_cache()
+                self._invalidate_audit_swr_cache()
                 if old_data.get("cargo_pack") != validated.get("cargo_pack"):
                     self._invalidate_cargo_ready_cache(cfg.paths.root)
                 if cfg.paths.root.is_dir():
@@ -8243,6 +8518,7 @@ class FleetService:
                 merged.update(clean_patch)
                 cfg.data["cargo_pack"] = merged
                 _backup_and_write_config_locked(cfg)
+                self._invalidate_audit_swr_cache()
                 new_cfg_ver = _config_version(self.config_path)
                 ws_root = cfg.paths.root
         self._invalidate_cargo_ready_cache(ws_root)

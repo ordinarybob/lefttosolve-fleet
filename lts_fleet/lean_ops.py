@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .auditor import load_catalog_index
-from .backend import CompileRequest, load_backend
+from .backend import CompileRequest, ancestor_stage_lock_path, load_backend
 from .claims import (
     RC_ALREADY_CLAIMED,
     RC_ALREADY_TAKEN_REMOTE,
@@ -38,6 +38,8 @@ from .claims import (
     list_active_locks,
     load_attempt_notes_index,
     read_lock_meta,
+    resolve_newest_upstream_ref,
+    resolve_upstream_ref_and_sha,
     resolve_upstream_sha,
 )
 from .config import (
@@ -110,6 +112,17 @@ _LINT_BASE_CACHE_LOCK = threading.Lock()
 _SCRATCH_DESK_CHECK_AT: dict[tuple[str, str], float] = {}
 _SCRATCH_DESK_CHECK_LOCK = threading.Lock()
 _ORIG_RESOLVE_UPSTREAM_SHA = resolve_upstream_sha
+_ORIG_RESOLVE_NEWEST_UPSTREAM_REF = resolve_newest_upstream_ref
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_GIT_COMMON_DIR_CACHE: dict[tuple[str, tuple[int, int, int, int]], tuple[Path, Path]] = {}
+_GIT_COMMON_DIR_CACHE_MAX = 128
+_GIT_COMMON_DIR_CACHE_LOCK = threading.Lock()
+_OMA_GIT_BLOB_CACHE: dict[tuple[str, str, str], tuple[float | None, bytes | None]] = {}
+_OMA_GIT_BLOB_CACHE_MAX = 256
+_OMA_GIT_BLOB_MAX_ENTRY_BYTES = 2 * 1024 * 1024
+_OMA_GIT_BLOB_POS_REF_TTL_SEC = 300.0
+_OMA_GIT_BLOB_NEG_TTL_SEC = 60.0
+_OMA_GIT_BLOB_CACHE_LOCK = threading.Lock()
 _LARGE_PROOF_MAX_BYTES = 4096 * 1024
 _STARTER_PROOF_RE = re.compile(
     r"^theorem\s+OMA\.(?:solution|disproof)\b[\s\S]{0,240}:=\s*(?:by\s+)?sorry$",
@@ -282,6 +295,22 @@ def _bounded_int_setting(cfg: FleetConfig, section: str, field: str, default: in
     return val
 
 
+def _relative_parts_under(child: Path, base: Path) -> tuple[str, ...] | None:
+    """Return `child`'s relative path parts under `base`, matching case-insensitively on Windows/macOS."""
+    try:
+        return child.relative_to(base).parts
+    except ValueError:
+        if sys.platform not in ("win32", "darwin"):
+            return None
+    child_parts = child.parts
+    base_parts = base.parts
+    if len(child_parts) < len(base_parts):
+        return None
+    if tuple(p.lower() for p in child_parts[: len(base_parts)]) == tuple(p.lower() for p in base_parts):
+        return child_parts[len(base_parts) :]
+    return None
+
+
 def effective_proof_limit_bytes(
     path: Path,
     max_bytes: int = DEFAULT_MAX_PROOF_BYTES,
@@ -290,7 +319,7 @@ def effective_proof_limit_bytes(
     cfg: FleetConfig | None = None,
     allowlist: set[str] | None = None,
 ) -> int:
-    """Resolve the effective max proof byte limit for `path`, matching exact normalized relative paths in `tools/large_proofs.txt`."""
+    """Resolve the effective max proof byte limit for `path`, matching normalized relative paths in `tools/large_proofs.txt`."""
     base_max = _safe_positive_int(max_bytes, DEFAULT_MAX_PROOF_BYTES)
     if cfg is not None:
         ov = cfg.data.get("overseer") if isinstance(getattr(cfg, "data", None), dict) else None
@@ -300,25 +329,35 @@ def effective_proof_limit_bytes(
     rel_from_oma = False
     if oma_dir is not None:
         try:
-            rel = path.resolve().relative_to(oma_dir.resolve()).as_posix()
-            rel_from_oma = True
+            rel_parts = _relative_parts_under(path.resolve(), oma_dir.resolve())
+            if rel_parts:
+                rel = Path(*rel_parts).as_posix()
+                rel_from_oma = True
         except (OSError, RuntimeError, ValueError):
             rel = path.name
     while rel.startswith("./"):
         rel = rel[2:]
     if rel_from_oma:
-        top = rel.split("/", 1)[0] if "/" in rel else ""
+        top = (rel.split("/", 1)[0] if "/" in rel else "").lower()
         is_non_proof = top in ("reductions", "statements")
     else:
-        is_non_proof = path.parent.name in ("reductions", "statements")
+        is_non_proof = path.parent.name.lower() in ("reductions", "statements")
     if is_non_proof:
         eff_max = max(1, min(base_max, DEFAULT_MAX_NON_PROOF_BYTES))
     else:
         eff_max = max(1, base_max)
     if oma_dir is not None:
         allowed = allowlist if allowlist is not None else _load_large_proof_allowlist(oma_dir)
-        if allowed and rel in allowed:
-            eff_max = max(eff_max, _LARGE_PROOF_MAX_BYTES)
+        if allowed:
+            in_allowlist = rel in allowed
+            if not in_allowlist and sys.platform in ("win32", "darwin"):
+                rel_ci = os.path.normcase(rel).replace("\\", "/").lower()
+                in_allowlist = any(
+                    os.path.normcase(entry).replace("\\", "/").lower() == rel_ci
+                    for entry in allowed
+                )
+            if in_allowlist:
+                eff_max = max(eff_max, _LARGE_PROOF_MAX_BYTES)
     return eff_max
 
 
@@ -517,7 +556,7 @@ def _load_catalog_entry(oma_dir: Path, root_id: str) -> dict | None:
     return load_catalog_index(oma_dir).get(root_id)
 
 
-_CORRECTION_ID_RE = re.compile(r"^(.+)-c([2-9]|[1-9]\d)$")
+_CORRECTION_ID_RE = re.compile(r"^(.+)-c([2-9]|[1-9]\d+)$")
 
 
 def correction_ancestor_ids(problem_id: str) -> list[str]:
@@ -534,6 +573,246 @@ def correction_ancestor_ids(problem_id: str) -> list[str]:
     return out
 
 
+def _canon_git_ref_alias(ref: str) -> str:
+    """Map full/short ref spellings of standard fallback branches to a shared canonical key."""
+    r = (ref or "").strip()
+    if r == "refs/remotes/upstream/main":
+        return "upstream/main"
+    if r == "refs/remotes/origin/main":
+        return "origin/main"
+    if r == "refs/heads/main":
+        return "main"
+    return r
+
+
+def _resolve_git_dirs(
+    repo: Path,
+    *,
+    git_bin: str = "git",
+    git_env: dict[str, str] | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Resolve `(git_dir, common_dir)` for `repo`, parsing `.git` locally with `git rev-parse` fallback."""
+    dot_git = repo / ".git"
+    try:
+        st = dot_git.lstat()
+    except OSError:
+        return None, None
+    repo_key = os.path.normcase(os.path.abspath(str(repo)))
+    stat_sig = (st.st_mode, st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+    cache_key = (repo_key, stat_sig)
+    with _GIT_COMMON_DIR_CACHE_LOCK:
+        cached = _GIT_COMMON_DIR_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    git_dir: Path | None = None
+    common_dir: Path | None = None
+    resolved_cleanly = False
+    if not is_link_or_junction(dot_git):
+        if dot_git.is_dir():
+            try:
+                git_dir = dot_git.resolve()
+            except (OSError, RuntimeError):
+                git_dir = Path(os.path.abspath(str(dot_git)))
+        elif dot_git.is_file():
+            try:
+                raw_txt = dot_git.read_text(encoding="utf-8", errors="replace")
+                for line in raw_txt.splitlines():
+                    s = line.strip()
+                    if s.lower().startswith("gitdir:"):
+                        raw_gd = s[7:].strip()
+                        if raw_gd:
+                            gd_p = Path(raw_gd)
+                            cand_gd = gd_p if gd_p.is_absolute() else (repo / gd_p)
+                            if cand_gd.is_dir():
+                                git_dir = cand_gd.resolve()
+                        break
+            except (OSError, RuntimeError):
+                git_dir = None
+
+        if git_dir is not None and git_dir.is_dir():
+            common_dir = git_dir
+            cd_file = git_dir / "commondir"
+            if cd_file.is_file() and not is_link_or_junction(cd_file):
+                try:
+                    cd_lines = [
+                        ln.strip()
+                        for ln in cd_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if ln.strip()
+                    ]
+                    if cd_lines:
+                        cd_p = Path(cd_lines[0])
+                        cand_cd = cd_p if cd_p.is_absolute() else (git_dir / cd_p)
+                        if cand_cd.is_dir():
+                            common_dir = cand_cd.resolve()
+                except (OSError, RuntimeError):
+                    common_dir = git_dir
+            resolved_cleanly = common_dir.is_dir()
+
+    if not resolved_cleanly:
+        env_use = (
+            git_env
+            if git_env is not None
+            else {**build_clean_subprocess_env(os.environ), "GIT_NO_LAZY_FETCH": "1"}
+        )
+        try:
+            proc = subprocess.run(
+                [git_bin, "-C", str(repo), "rev-parse", "--git-dir", "--git-common-dir"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env_use,
+                timeout=5,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                if len(lines) >= 2:
+                    gd_p = Path(lines[0])
+                    cd_p = Path(lines[1])
+                    cand_gd = (gd_p if gd_p.is_absolute() else (repo / gd_p)).resolve()
+                    cand_cd = (cd_p if cd_p.is_absolute() else (repo / cd_p)).resolve()
+                    if cand_gd.is_dir() and cand_cd.is_dir():
+                        git_dir = cand_gd
+                        common_dir = cand_cd
+                        resolved_cleanly = True
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+
+    if git_dir is None or common_dir is None:
+        fallback_p = Path(os.path.abspath(str(dot_git)))
+        git_dir = git_dir or fallback_p
+        common_dir = common_dir or git_dir
+
+    if resolved_cleanly:
+        with _GIT_COMMON_DIR_CACHE_LOCK:
+            _GIT_COMMON_DIR_CACHE.pop(cache_key, None)
+            while len(_GIT_COMMON_DIR_CACHE) >= _GIT_COMMON_DIR_CACHE_MAX:
+                _GIT_COMMON_DIR_CACHE.pop(next(iter(_GIT_COMMON_DIR_CACHE)), None)
+            _GIT_COMMON_DIR_CACHE[cache_key] = (git_dir, common_dir)
+    return git_dir, common_dir
+
+
+def _resolve_local_git_ref_sha(git_dir: Path, common_dir: Path, ref: str) -> str:
+    """Best-effort local resolution of a git ref to its 40-char commit SHA (returns '' if unresolved)."""
+    r = (ref or "").strip()
+    if not r:
+        return ""
+    if _SHA40_RE.fullmatch(r):
+        return r
+
+    def _read_full_ref(full_ref: str, depth: int = 0) -> str:
+        if depth > 4:
+            return ""
+        if (
+            not full_ref.startswith("refs/")
+            or ".." in full_ref.split("/")
+            or "\\" in full_ref
+            or any(ord(c) < 32 or ord(c) == 127 for c in full_ref)
+        ):
+            return ""
+        try:
+            loose = ensure_contained_path(common_dir / full_ref, common_dir, allow_missing=True)
+            if loose.is_file() and not is_link_or_junction(loose):
+                val = loose.read_text(encoding="utf-8", errors="replace").strip()
+                if _SHA40_RE.fullmatch(val):
+                    return val
+                if val.startswith("ref:"):
+                    return _read_full_ref(val[4:].strip(), depth + 1)
+        except (OSError, ValueError):
+            pass
+        packed = common_dir / "packed-refs"
+        try:
+            if packed.is_file() and not is_link_or_junction(packed) and packed.stat().st_size <= 16 * 1024 * 1024:
+                for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not line or line.startswith(("#", "^")):
+                        continue
+                    parts = line.split(None, 1)
+                    if len(parts) == 2 and parts[1].strip() == full_ref and _SHA40_RE.fullmatch(parts[0]):
+                        return parts[0]
+        except OSError:
+            pass
+        return ""
+
+    if r == "HEAD":
+        head_p = git_dir / "HEAD"
+        try:
+            if head_p.is_file() and not is_link_or_junction(head_p):
+                val = head_p.read_text(encoding="utf-8", errors="replace").strip()
+                if _SHA40_RE.fullmatch(val):
+                    return val
+                if val.startswith("ref:"):
+                    return _read_full_ref(val[4:].strip(), 1)
+        except OSError:
+            pass
+        return ""
+
+    candidates: list[str]
+    if r.startswith("refs/"):
+        candidates = [r]
+    elif r == "upstream/main":
+        candidates = ["refs/remotes/upstream/main"]
+    elif r == "origin/main":
+        candidates = ["refs/remotes/origin/main"]
+    elif r == "main":
+        candidates = ["refs/heads/main"]
+    else:
+        candidates = [f"refs/heads/{r}", f"refs/remotes/{r}", f"refs/tags/{r}"]
+
+    for full in candidates:
+        sha = _read_full_ref(full)
+        if sha:
+            return sha
+    return ""
+
+
+def _oma_git_blob_cache_get(cache_key: tuple[str, str, str]) -> tuple[bool, bytes | None]:
+    """Look up `(hit, payload_or_None)` in the bounded in-memory git blob cache."""
+    now_mono = time.monotonic()
+    with _OMA_GIT_BLOB_CACHE_LOCK:
+        entry = _OMA_GIT_BLOB_CACHE.get(cache_key)
+        if entry is None:
+            return False, None
+        expires_at, payload = entry
+        if expires_at is not None and now_mono >= expires_at:
+            _OMA_GIT_BLOB_CACHE.pop(cache_key, None)
+            return False, None
+        _OMA_GIT_BLOB_CACHE.pop(cache_key, None)
+        _OMA_GIT_BLOB_CACHE[cache_key] = entry
+        return True, payload
+
+
+def _oma_git_blob_cache_put(
+    cache_key: tuple[str, str, str],
+    payload: bytes | None,
+    *,
+    is_immutable_sha: bool,
+) -> None:
+    """Store a positive or short-TTL negative git blob lookup in the bounded in-memory cache."""
+    if payload is not None and len(payload) > _OMA_GIT_BLOB_MAX_ENTRY_BYTES:
+        return
+    now_mono = time.monotonic()
+    if payload is None:
+        expires_at: float | None = now_mono + _OMA_GIT_BLOB_NEG_TTL_SEC
+    elif is_immutable_sha:
+        expires_at = None
+    else:
+        expires_at = now_mono + _OMA_GIT_BLOB_POS_REF_TTL_SEC
+    with _OMA_GIT_BLOB_CACHE_LOCK:
+        _OMA_GIT_BLOB_CACHE.pop(cache_key, None)
+        if len(_OMA_GIT_BLOB_CACHE) >= _OMA_GIT_BLOB_CACHE_MAX:
+            expired_keys = [
+                k for k, (exp, _) in _OMA_GIT_BLOB_CACHE.items() if exp is not None and now_mono >= exp
+            ]
+            for ek in expired_keys:
+                _OMA_GIT_BLOB_CACHE.pop(ek, None)
+            while len(_OMA_GIT_BLOB_CACHE) >= _OMA_GIT_BLOB_CACHE_MAX:
+                _OMA_GIT_BLOB_CACHE.pop(next(iter(_OMA_GIT_BLOB_CACHE)), None)
+        _OMA_GIT_BLOB_CACHE[cache_key] = (expires_at, payload)
+
+
 def read_oma_git_blob(
     oma_dir: Path,
     rel_posix: str,
@@ -541,7 +820,7 @@ def read_oma_git_blob(
     git_bin: str = "git",
     fallback_dirs: list[Path] | None = None,
 ) -> bytes | None:
-    """Read a non-empty OMA file from disk or git (`upstream/main`, `origin/main`, `main`)."""
+    """Read a non-empty OMA file from disk or git (newest upstream ref first, then main fallbacks)."""
     rel = str(rel_posix or "").replace("\\", "/").strip()
     if (
         not rel
@@ -571,14 +850,67 @@ def read_oma_git_blob(
                     return raw
         except (ValueError, OSError):
             continue
+
+    git_env = {**build_clean_subprocess_env(os.environ), "GIT_NO_LAZY_FETCH": "1"}
+    seen_common_dirs: set[str] = set()
     for repo in repos:
         if not (repo / ".git").exists():
             continue
-        for ref in ("upstream/main", "origin/main", "main"):
+        git_dir, common_dir = _resolve_git_dirs(repo, git_bin=git_bin, git_env=git_env)
+        if git_dir is None or common_dir is None:
+            continue
+        common_key = os.path.normcase(os.path.abspath(str(common_dir)))
+        if common_key in seen_common_dirs:
+            continue
+        seen_common_dirs.add(common_key)
+
+        newest_ref = ""
+        newest_sha = ""
+        try:
+            newest_ref = (resolve_newest_upstream_ref(repo, git_bin=git_bin) or "").strip()
+            if newest_ref and resolve_newest_upstream_ref is _ORIG_RESOLVE_NEWEST_UPSTREAM_REF:
+                r_ref, r_sha = resolve_upstream_ref_and_sha(repo, git_bin=git_bin)
+                if r_ref == newest_ref and _SHA40_RE.fullmatch(r_sha or ""):
+                    newest_sha = r_sha
+        except Exception:
+            newest_ref = ""
+            newest_sha = ""
+
+        candidate_refs: list[str] = []
+        seen_aliases: set[str] = set()
+        for raw_ref in (newest_ref, "upstream/main", "origin/main", "main"):
+            ref_s = (raw_ref or "").strip()
+            if not ref_s:
+                continue
+            alias = _canon_git_ref_alias(ref_s)
+            if alias in seen_aliases:
+                continue
+            seen_aliases.add(alias)
+            candidate_refs.append(ref_s)
+
+        seen_ref_keys: set[str] = set()
+        for ref in candidate_refs:
+            ref_sha = _resolve_local_git_ref_sha(git_dir, common_dir, ref)
+            if not ref_sha and ref == newest_ref and newest_sha:
+                ref_sha = newest_sha
+            is_sha = bool(ref_sha and _SHA40_RE.fullmatch(ref_sha))
+            ref_key = ref_sha if is_sha else _canon_git_ref_alias(ref)
+            if ref_key in seen_ref_keys:
+                continue
+            seen_ref_keys.add(ref_key)
+
+            cache_key = (common_key, ref_key, rel)
+            hit, cached_payload = _oma_git_blob_cache_get(cache_key)
+            if hit:
+                if cached_payload is not None:
+                    return cached_payload
+                continue
+
             try:
                 proc = subprocess.run(
                     [git_bin, "-C", str(repo), "show", f"{ref}:{rel}"],
                     capture_output=True,
+                    env=git_env,
                     timeout=15,
                     check=False,
                     **hidden_subprocess_kwargs(),
@@ -586,7 +918,9 @@ def read_oma_git_blob(
             except (OSError, subprocess.SubprocessError):
                 continue
             if proc.returncode == 0 and proc.stdout:
+                _oma_git_blob_cache_put(cache_key, proc.stdout, is_immutable_sha=is_sha)
                 return proc.stdout
+            _oma_git_blob_cache_put(cache_key, None, is_immutable_sha=False)
     return None
 
 
@@ -1014,6 +1348,7 @@ def ensure_fc_imports_built(
                 timeout=timeout,
                 budget=budget,
                 rss_cap_mb=rss_cap_mb,
+                max_output_bytes=32 * 1024 * 1024,
             )
             detail = (res.stdout + "\n" + res.stderr).strip()[:2000]
             if res.timed_out:
@@ -1956,51 +2291,67 @@ def run_upstream_lint(
         env["OMA_LINT_BASE"] = resolved_base
 
     # upstream tools/lint.py checks Path("statements/<parent>.lean").is_file() on disk
-    # rather than git; materialize missing -c<k> ancestor statements temporarily.
-    temp_created: list[Path] = []
+    # rather than git; serialize and materialize missing -c<k> ancestor statements temporarily.
     try:
-        try:
-            root_id, _ = prerequisite_chain(target_file.stem)
-            ancestors = correction_ancestor_ids(root_id)
-        except ValueError:
-            ancestors = []
-        for anc_id in ancestors:
-            rel_anc = f"statements/{anc_id}.lean"
-            try:
-                anc_path = ensure_contained_path(oma_dir / rel_anc, oma_dir / "statements", allow_missing=True)
-            except ValueError:
-                continue
-            if is_link_or_junction(anc_path.parent) or is_link_or_junction(anc_path):
-                continue
-            try:
-                if anc_path.is_file() and anc_path.stat().st_size > 0:
-                    continue
-            except OSError:
-                continue
-            raw_anc = read_oma_git_blob(
-                oma_dir,
-                rel_anc,
-                git_bin=git_bin,
-                fallback_dirs=[cfg.paths.oma_root],
-            )
-            if raw_anc:
-                anc_path.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_bytes(anc_path, raw_anc)
-                temp_created.append(anc_path)
+        root_id, _ = prerequisite_chain(target_file.stem)
+        ancestors = correction_ancestor_ids(root_id)
+    except ValueError:
+        ancestors = []
 
-        args = [sys.executable, "-I", "-X", "utf8", str(lint_py), rel, str(cat_json)]
-        proc = run_managed_subprocess(args, cwd=oma_dir, env=env, timeout=120)
-        out = (proc.stdout + "\n" + proc.stderr).strip()
-        if proc.timed_out:
-            return 124, f"LINT_TIMEOUT: tools/lint.py exceeded 120s\n{out}".strip()
-        return proc.returncode, out
-    finally:
-        for tp in temp_created:
+    with contextlib.ExitStack() as anc_stack:
+        if ancestors:
+            anc_lock_p = ancestor_stage_lock_path(cfg, oma_dir)
+            if is_link_or_junction(anc_lock_p.parent) or is_link_or_junction(anc_lock_p):
+                return 2, f"ERROR: refusing symlink/junction ancestor staging lock: {anc_lock_p}"
             try:
-                if not is_link_or_junction(tp):
-                    tp.unlink(missing_ok=True)
-            except OSError:
-                pass
+                got_anc_lock = anc_stack.enter_context(file_lock(anc_lock_p, timeout_sec=120.0))
+            except ValueError as exc:
+                return 2, f"ERROR: {exc}"
+            if not got_anc_lock:
+                return (
+                    124,
+                    f"ANCESTOR_STAGE_LOCK_TIMEOUT: could not acquire ancestor staging lock for {oma_dir} within 120s",
+                )
+
+        temp_created: list[Path] = []
+        try:
+            for anc_id in ancestors:
+                rel_anc = f"statements/{anc_id}.lean"
+                try:
+                    anc_path = ensure_contained_path(oma_dir / rel_anc, oma_dir / "statements", allow_missing=True)
+                except ValueError:
+                    continue
+                if is_link_or_junction(anc_path.parent) or is_link_or_junction(anc_path):
+                    continue
+                try:
+                    if anc_path.is_file() and anc_path.stat().st_size > 0:
+                        continue
+                except OSError:
+                    continue
+                raw_anc = read_oma_git_blob(
+                    oma_dir,
+                    rel_anc,
+                    git_bin=git_bin,
+                    fallback_dirs=[cfg.paths.oma_root],
+                )
+                if raw_anc:
+                    anc_path.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_bytes(anc_path, raw_anc)
+                    temp_created.append(anc_path)
+
+            args = [sys.executable, "-I", "-X", "utf8", str(lint_py), rel, str(cat_json)]
+            proc = run_managed_subprocess(args, cwd=oma_dir, env=env, timeout=120)
+            out = (proc.stdout + "\n" + proc.stderr).strip()
+            if proc.timed_out:
+                return 124, f"LINT_TIMEOUT: tools/lint.py exceeded 120s\n{out}".strip()
+            return proc.returncode, out
+        finally:
+            for tp in temp_created:
+                try:
+                    if not is_link_or_junction(tp):
+                        tp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def _candidate_oma_dirs(oma_dir: Path, cfg: FleetConfig | None = None) -> list[Path]:
@@ -2019,7 +2370,7 @@ def _candidate_oma_dirs(oma_dir: Path, cfg: FleetConfig | None = None) -> list[P
             _add(repo)
     else:
         oma_abs = Path(os.path.abspath(str(oma_dir)))
-        if oma_abs.name == "open-math-agents" and oma_abs.parent.parent.name == "workers":
+        if oma_abs.name.lower() == "open-math-agents" and oma_abs.parent.parent.name.lower() == "workers":
             workers_dir = oma_abs.parent.parent
             root_oma = workers_dir.parent / "open-math-agents"
             if root_oma.is_dir():
@@ -2040,22 +2391,21 @@ def _match_production_area_in_oma(oma_root: Path, file_path: Path) -> str:
 
     Refuses symlinks/junctions at or inside production subdirectories under `oma_root`.
     """
+    prod_names = ("proofs", "reductions", "statements")
     file_abs = Path(os.path.abspath(str(file_path)))
     oma_abs = Path(os.path.abspath(str(oma_root)))
-    try:
-        rel_parts = file_abs.relative_to(oma_abs).parts
-        if len(rel_parts) >= 2 and rel_parts[0] in ("proofs", "reductions", "statements"):
+    rel_parts = _relative_parts_under(file_abs, oma_abs)
+    if rel_parts is not None and len(rel_parts) >= 2:
+        area = rel_parts[0].lower()
+        if area in prod_names:
             if is_link_or_junction(oma_abs):
                 raise ValueError(f"Symlink/junction open-math-agents directory refused: {oma_root}")
             cur = oma_abs
             for part in rel_parts:
                 cur = cur / part
                 if is_link_or_junction(cur):
-                    raise ValueError(f"Symlink/junction refused in production area '{rel_parts[0]}': {cur}")
-            return rel_parts[0]
-    except ValueError as exc:
-        if "Symlink/junction" in str(exc):
-            raise
+                    raise ValueError(f"Symlink/junction refused in production area '{area}': {cur}")
+            return area
 
     if is_link_or_junction(oma_root):
         return ""
@@ -2065,32 +2415,29 @@ def _match_production_area_in_oma(oma_root: Path, file_path: Path) -> str:
         return ""
 
     # Check lexical path against resolved oma_root (handles OS ancestor symlinks like /var -> /private/var)
-    try:
-        rel_parts = file_abs.relative_to(oma_res).parts
-        if len(rel_parts) >= 2 and rel_parts[0] in ("proofs", "reductions", "statements"):
+    rel_parts = _relative_parts_under(file_abs, oma_res)
+    if rel_parts is not None and len(rel_parts) >= 2:
+        area = rel_parts[0].lower()
+        if area in prod_names:
             cur = oma_res
             for part in rel_parts:
                 cur = cur / part
                 if is_link_or_junction(cur):
-                    raise ValueError(f"Symlink/junction refused in production area '{rel_parts[0]}': {cur}")
-            return rel_parts[0]
-    except ValueError as exc:
-        if "Symlink/junction" in str(exc):
-            raise
+                    raise ValueError(f"Symlink/junction refused in production area '{area}': {cur}")
+            return area
 
     # Check resolved target only when contained inside oma_res (catches scratch symlinks pointing into proofs/)
     try:
         file_res = file_path.resolve()
-        rel_parts = file_res.relative_to(oma_res).parts
-        if len(rel_parts) >= 2 and rel_parts[0] in ("proofs", "reductions", "statements"):
-            if is_link_or_junction(file_path):
-                raise ValueError(f"Symlink/junction targeting production area '{rel_parts[0]}' refused: {file_path}")
-            return rel_parts[0]
-    except ValueError as exc:
-        if "Symlink/junction" in str(exc):
-            raise
     except (OSError, RuntimeError):
-        pass
+        return ""
+    rel_parts = _relative_parts_under(file_res, oma_res)
+    if rel_parts is not None and len(rel_parts) >= 2:
+        area = rel_parts[0].lower()
+        if area in prod_names:
+            if is_link_or_junction(file_path):
+                raise ValueError(f"Symlink/junction targeting production area '{area}' refused: {file_path}")
+            return area
     return ""
 
 
@@ -2102,13 +2449,13 @@ def _production_area_with_oma(
 ) -> tuple[str, Path | None]:
     """Return `(area, owning_oma_dir)` across `oma_dir` and all worker/root `open-math-agents/` dirs."""
     prod_names = ("proofs", "reductions", "statements")
-    if not any(part in prod_names for part in abs_file.parts):
+    if not any(part.lower() in prod_names for part in abs_file.parts):
         if not is_link_or_junction(abs_file):
             try:
                 res_parts = abs_file.resolve().parts
             except (OSError, RuntimeError):
                 res_parts = ()
-            if not any(part in prod_names for part in res_parts):
+            if not any(part.lower() in prod_names for part in res_parts):
                 return "", None
     for cand_oma in _candidate_oma_dirs(oma_dir, cfg=cfg):
         area = _match_production_area_in_oma(cand_oma, abs_file)
@@ -2333,9 +2680,16 @@ def compile_lean_file(
         max_errors=40,
         tail_lines=120,
     )
+    via_backend = str(getattr(res, "via_backend", "") or "").strip()
+    fallback_from = str(getattr(res, "fallback_from", "") or "").strip()
+    backend_parts = [f"backend={res.backend_name}"]
+    if via_backend and via_backend != res.backend_name:
+        backend_parts.append(f"via={via_backend}")
+    if fallback_from:
+        backend_parts.append(f"fallback_from={fallback_from}")
     print(
         f"EXIT={res.exit_code} ELAPSED={res.elapsed_sec:.2f}s WAIT={res.wait_sec:.2f}s "
-        f"DIAGNOSTICS={len(res.diagnostics)} ERRORS={diag_view['error_count']} (backend={res.backend_name})"
+        f"DIAGNOSTICS={len(res.diagnostics)} ERRORS={diag_view['error_count']} ({', '.join(backend_parts)})"
     )
     if diag_view["hard_errors"]:
         print("--- ERROR SUMMARY (first 40 errors) ---")
@@ -2356,6 +2710,11 @@ def compile_lean_file(
         for line in lines[:60]:
             print(line)
 
+    compile_event_extra: dict[str, Any] = {}
+    if via_backend:
+        compile_event_extra["via_backend"] = via_backend
+    if fallback_from:
+        compile_event_extra["fallback_from"] = fallback_from
     log_event(
         cfg,
         w,
@@ -2366,5 +2725,6 @@ def compile_lean_file(
         wait_sec=res.wait_sec,
         diagnostics=len(res.diagnostics),
         backend=res.backend_name,
+        **compile_event_extra,
     )
     return res.exit_code

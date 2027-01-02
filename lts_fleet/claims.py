@@ -1123,7 +1123,7 @@ def _format_prior_note_snippet(rec: dict[str, Any], fallback_pid: str) -> str:
     return f"[{src} by {solver}] {rendered[:180]}"
 
 
-def add_fleet_skip(
+def add_fleet_skip_status(
     cfg: FleetConfig,
     problem_id: str,
     worker: str,
@@ -1131,9 +1131,21 @@ def add_fleet_skip(
     *,
     allow_transient: bool = False,
     permanent: bool = False,
-) -> bool:
-    """Append an objective or explicitly permanent skip to claims/skip_targets.jsonl under lock."""
-    pid = clean_problem_id(problem_id)
+) -> str:
+    """Append an objective or explicitly permanent skip and return a structured outcome status.
+
+    Returns one of:
+      - `"skipped"`: newly persisted to `skip_targets.jsonl` (or upgraded an existing entry)
+      - `"unchanged"`: target was already skipped in `skip_targets.jsonl`
+      - `"routed_attempt_note"`: non-defect, non-transient reason persisted to `attempt_notes.jsonl`
+      - `"refused_transient"`: transient/infra reason refused (not written to `skip_targets.jsonl`)
+      - `"failed"`: symlink/junction refusal, lock timeout, validation failure, or write error
+    """
+    try:
+        pid = validate_problem_id(problem_id)
+        norm_worker = normalize_worker_id(worker) or "unknown"
+    except ValueError:
+        return "failed"
     reason = (reason or "").strip()
     if not allow_transient and not permanent:
         matched_pat = match_transient_skip_reason(cfg, reason)
@@ -1144,32 +1156,33 @@ def add_fleet_skip(
                 "allow_transient=True, or supply a concrete mathematical reason.",
                 file=sys.stderr,
             )
-            return False
+            return "refused_transient"
         if not is_objective_permanent_skip_reason(reason):
             print(
                 f"[guard] NOT adding {pid} to skip_targets.jsonl: reason {reason!r} is not an objective "
                 "mathematical/soundness/feasibility defect; routing to attempt_notes.jsonl instead.",
                 file=sys.stderr,
             )
-            add_attempt_note(cfg, pid, worker, reason or "non-defect skip note")
-            return False
+            note_res = add_attempt_note(cfg, pid, norm_worker, reason or "non-defect skip note")
+            return "routed_attempt_note" if (isinstance(note_res, dict) and note_res.get("ok")) else "failed"
 
     skip_path = cfg.paths.skip_file
     if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(skip_path):
-        return False
+        return "failed"
     lock_path = skip_path.with_name(skip_path.name + ".lock")
     if is_link_or_junction(lock_path):
-        return False
+        return "failed"
 
-    norm_worker = normalize_worker_id(worker) or "unknown"
     is_dead_tree = _is_dead_tree_reason(reason)
     is_sorry_ax = bool(_SORRY_AX_REASON_RE.search(reason))
-    wrote = False
+    status = "failed"
     try:
         cfg.paths.claims_dir.mkdir(parents=True, exist_ok=True)
+        if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(skip_path) or is_link_or_junction(lock_path):
+            return "failed"
         with file_lock(lock_path, timeout_sec=10.0) as have_lock:
             if not have_lock or is_link_or_junction(skip_path):
-                return False
+                return "failed"
             existing = None
             if skip_path.is_file() and skip_path.stat().st_size > 0:
                 existing = find_fleet_skip(cfg, pid)
@@ -1179,7 +1192,7 @@ def add_fleet_skip(
                 upgrade_to_sorry_ax = bool(is_sorry_ax and not _SORRY_AX_REASON_RE.search(existing_reason))
                 upgrade_to_perm = bool((permanent and not existing.get("permanent")) or (allow_transient and not existing.get("allow_transient")))
                 if not (upgrade_to_dead_tree or upgrade_to_sorry_ax or upgrade_to_perm):
-                    return False
+                    return "unchanged"
             rec: dict[str, Any] = {
                 "problem": pid,
                 "solver": norm_worker,
@@ -1191,13 +1204,36 @@ def add_fleet_skip(
             if permanent:
                 rec["permanent"] = True
             _append_jsonl_unlocked(skip_path, [rec])
-            wrote = True
+            status = "skipped"
     except (OSError, ValueError):
-        return False
+        return "failed"
 
-    if wrote and (is_dead_tree or is_sorry_ax):
+    if status == "skipped" and (is_dead_tree or is_sorry_ax):
         _try_resolve_rescue(cfg, pid, status="abandoned", worker=norm_worker)
-    return wrote
+    return status
+
+
+def add_fleet_skip(
+    cfg: FleetConfig,
+    problem_id: str,
+    worker: str,
+    reason: str,
+    *,
+    allow_transient: bool = False,
+    permanent: bool = False,
+) -> bool:
+    """Append an objective or explicitly permanent skip to claims/skip_targets.jsonl under lock."""
+    return (
+        add_fleet_skip_status(
+            cfg,
+            problem_id,
+            worker,
+            reason,
+            allow_transient=allow_transient,
+            permanent=permanent,
+        )
+        == "skipped"
+    )
 
 
 def _has_open_helper_rescue(
@@ -1434,7 +1470,7 @@ def add_attempt_note(
                 if cd_until <= ts_ep:
                     cd_until = round(ts_ep + max(eff_cd, 0.01), 2)
             else:
-                cd_until = ts_ep
+                cd_until = 0.0
             rec: dict[str, Any] = {
                 "problem": pid,
                 "solver": norm_worker,
@@ -4966,9 +5002,16 @@ def release_problem(
     allow_transient: bool = False,
     breaks_at: str = "",
     salvage: str = "",
+    cooldown_sec: float | None = None,
 ) -> ClaimResult:
     w = normalize_worker_id(worker, allow_empty=False)
     pid, lock_path = _claim_lock_path(cfg, problem_id)
+    eff_cooldown_sec: float | None = None
+    if cooldown_sec is not None:
+        parsed_cd = _safe_finite_float(cooldown_sec)
+        if parsed_cd is None:
+            raise ValueError(f"Invalid cooldown_sec: {cooldown_sec!r}")
+        eff_cooldown_sec = max(0.0, parsed_cd)
     surface_unread_notices(cfg, w)
 
     if is_link_or_junction(cfg.paths.claims_dir) or is_link_or_junction(lock_path):
@@ -5034,7 +5077,9 @@ def release_problem(
     attempt_note_info: dict[str, Any] | None = None
     skip_transient_pat: str | None = None
     if reason or breaks_at or salvage:
-        skip_transient_pat = None if (allow_transient or not reason) else match_transient_skip_reason(cfg, reason)
+        skip_transient_pat = (
+            None if (allow_transient or not (reason or "").strip()) else match_transient_skip_reason(cfg, reason)
+        )
         if skip_transient_pat is not None and not breaks_at and not salvage:
             pass
         elif (
@@ -5050,13 +5095,27 @@ def release_problem(
         elif reason and (allow_transient or is_objective_permanent_skip_reason(reason)):
             skip_added = add_fleet_skip(cfg, pid, w, reason, allow_transient=allow_transient)
         else:
+            note_kwargs: dict[str, Any] = {
+                "breaks_at": breaks_at,
+                "salvage": salvage,
+            }
+            if eff_cooldown_sec is not None:
+                note_kwargs["cooldown_sec"] = eff_cooldown_sec
+                if eff_cooldown_sec == 0.0:
+                    note_kwargs["count_attempt"] = False
+            elif skip_transient_pat is not None:
+                note_kwargs["cooldown_sec"] = 0.0
+                note_kwargs["count_attempt"] = False
+            note_text = (
+                (reason or "").strip()
+                or (f"breaks_at: {breaks_at.strip()}" if (breaks_at or "").strip() else f"salvage: {salvage.strip()}")
+            )
             attempt_note_info = add_attempt_note(
                 cfg,
                 pid,
                 w,
-                reason or (f"breaks_at: {breaks_at}" if breaks_at else f"salvage: {salvage}"),
-                breaks_at=breaks_at,
-                salvage=salvage,
+                note_text,
+                **note_kwargs,
             )
 
     removed = False
@@ -5118,8 +5177,17 @@ def release_problem(
         elif raced_logged:
             suffix = f" [logged raced TTL: {reason}]"
         elif attempt_note_info and attempt_note_info.get("ok"):
-            cd_h = round(float(attempt_note_info.get("cooldown_sec") or 0.0) / 3600.0, 1)
-            suffix = f" [logged attempt note #{attempt_note_info['attempt']}; cooldown {cd_h:g}h: {reason or breaks_at or salvage}]"
+            cd_sec_logged = float(attempt_note_info.get("cooldown_sec") or 0.0)
+            att_num = int(attempt_note_info.get("attempt") or 0)
+            label = reason or breaks_at or salvage
+            if att_num > 0:
+                cd_h = round(cd_sec_logged / 3600.0, 1)
+                suffix = f" [logged attempt note #{att_num}; cooldown {cd_h:g}h: {label}]"
+            elif cd_sec_logged > 0.0:
+                cd_h = round(cd_sec_logged / 3600.0, 1)
+                suffix = f" [logged attempt note; cooldown {cd_h:g}h: {label}]"
+            else:
+                suffix = f" [logged attempt note (no cooldown): {label}]"
         elif skip_transient_pat is not None:
             suffix = f" [transient reason not added to skip list: {reason}]"
 

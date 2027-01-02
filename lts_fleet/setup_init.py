@@ -66,7 +66,7 @@ from .config import (
     worker_dir_name,
 )
 from .daemon_ctl import cleanup_stale_daemon_records, daemon_status, list_managed_daemon_records
-from .events import utc_now_iso
+from .events import recover_orphaned_jsonl_rotation_temps, utc_now_iso
 from .http_util import resolve_github_git_env
 from .resources import (
     AGGRESSIVENESS_PROFILES,
@@ -1921,7 +1921,9 @@ def _materialize_workspace_assets(
                     from .cargo_pack import (
                         DOC_APPLY_MAP,
                         LOCAL_ADDENDUM_MAP,
+                        _append_sections_to_local_addendum,
                         _extract_custom_markdown_sections,
+                        ensure_local_doc_addenda,
                         is_cargo_pack_managed_doc,
                     )
 
@@ -1937,7 +1939,10 @@ def _materialize_workspace_assets(
                                 and not _has_link_under_root(pack_copy, ws_root)
                             ):
                                 pack_refresh_bytes = pack_copy.read_bytes()
-                                base_texts = [bundled_data.decode("utf-8", errors="replace"), pack_refresh_bytes.decode("utf-8", errors="replace")]
+                                base_texts = [
+                                    bundled_data.decode("utf-8", errors="replace"),
+                                    pack_refresh_bytes.decode("utf-8", errors="replace"),
+                                ]
                                 custom_secs = _extract_custom_markdown_sections(
                                     cur_raw.decode("utf-8", errors="replace"),
                                     base_texts,
@@ -1946,15 +1951,22 @@ def _materialize_workspace_assets(
                                 local_rel = LOCAL_ADDENDUM_MAP.get(rel_key, "")
                                 if custom_secs and local_rel:
                                     local_p = ws_root / local_rel
-                                    if not _has_link_under_root(local_p, ws_root):
-                                        existing_loc = local_p.read_text(encoding="utf-8", errors="replace") if local_p.is_file() else ""
-                                        add_txt = "\n\n".join(s for s in custom_secs if s and s not in existing_loc)
-                                        if add_txt:
-                                            sep = "\n\n" if existing_loc and not existing_loc.endswith("\n\n") else ""
-                                            atomic_write_text(local_p, existing_loc + sep + add_txt + "\n")
+                                    if _has_link_under_root(local_p, ws_root):
+                                        raise ValueError(
+                                            f"Refusing to migrate local sections through symlink/junction: {local_rel}"
+                                        )
+                                    if local_p.exists() and not local_p.is_file():
+                                        raise ValueError(
+                                            f"Local addendum path is not a regular file: {local_rel}"
+                                        )
+                                    ensure_local_doc_addenda(ws_root)
+                                    _append_sections_to_local_addendum(ws_root, local_rel, custom_secs)
                 except Exception as exc:
+                    msg = f"could not check/migrate Cargo Pack doc {rel_key}: {exc}"
                     if errors_out is not None:
-                        errors_out.append(f"could not check/migrate Cargo Pack doc {rel_key}: {exc}")
+                        errors_out.append(msg)
+                    print(f"[lts-fleet] warning: {msg}", file=sys.stderr)
+                    continue
                 if pack_refresh_bytes is not None:
                     bundled_data = pack_refresh_bytes
                     bundled_sha = _drift_hash(bundled_data, src_file.suffix)
@@ -2346,7 +2358,22 @@ def _run_maybe_streamed(
         "errors": "replace",
     }
 
+    job_lock = threading.Lock()
     job: Any = None
+
+    def close_job_once() -> None:
+        nonlocal job
+        with job_lock:
+            handle = job
+            job = None
+        if handle:
+            close_h = getattr(_resources_mod, "_close_win_handle", None)
+            if callable(close_h):
+                try:
+                    close_h(handle)
+                except Exception:
+                    pass
+
     if sys.platform == "win32":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | int(
             getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -2358,11 +2385,22 @@ def _run_maybe_streamed(
         popen_kwargs["start_new_session"] = True
 
     child_start_wall = time.time()
-    proc: subprocess.Popen[Any] = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        proc: subprocess.Popen[Any] = subprocess.Popen(cmd, **popen_kwargs)
+    except BaseException:
+        close_job_once()
+        raise
+    proc_start = process_start_id(proc.pid)
     if job:
         assign_job = getattr(_resources_mod, "_assign_win_job", None)
         if callable(assign_job):
-            assign_job(job, proc.pid)
+            with job_lock:
+                h_assign = job
+            if h_assign:
+                try:
+                    assign_job(h_assign, proc.pid)
+                except Exception:
+                    pass
 
     if proc_hook is not None:
         try:
@@ -2388,11 +2426,14 @@ def _run_maybe_streamed(
                     if cancel_event.wait(0.1):
                         if not done_ev.is_set():
                             cancelled = True
-                            terminate_process_tree(proc.pid)
-                            try:
-                                proc.kill()
-                            except OSError:
-                                pass
+                            if proc.poll() is None:
+                                terminate_process_tree(proc.pid, expected_start_id=proc_start)
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
+                            if sys.platform == "win32":
+                                close_job_once()
                         return
                 elif done_ev.wait(0.1):
                     return
@@ -2406,11 +2447,14 @@ def _run_maybe_streamed(
                                 log_cb(f"[timeout] No output for {int(stall_timeout_sec)}s; terminated.")
                             except Exception:
                                 pass
-                        terminate_process_tree(proc.pid)
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
+                        if proc.poll() is None:
+                            terminate_process_tree(proc.pid, expected_start_id=proc_start)
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                        if sys.platform == "win32":
+                            close_job_once()
                     return
                 if has_timeout and timeout_sec is not None and (now_w - t0) >= timeout_sec:
                     if not done_ev.is_set():
@@ -2420,11 +2464,14 @@ def _run_maybe_streamed(
                                 log_cb(f"[timeout] Command exceeded {int(timeout_sec)}s; terminated.")
                             except Exception:
                                 pass
-                        terminate_process_tree(proc.pid)
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
+                        if proc.poll() is None:
+                            terminate_process_tree(proc.pid, expected_start_id=proc_start)
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                        if sys.platform == "win32":
+                            close_job_once()
                     return
 
         watcher = threading.Thread(target=_watch_cancel_or_timeout, name="lts-prov-cancel", daemon=True)
@@ -2455,7 +2502,10 @@ def _run_maybe_streamed(
             for raw_line in proc.stdout:
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
-                    terminate_process_tree(proc.pid)
+                    if proc.poll() is None:
+                        terminate_process_tree(proc.pid, expected_start_id=proc_start)
+                    if sys.platform == "win32":
+                        close_job_once()
                     break
                 if timed_out:
                     break
@@ -2483,20 +2533,22 @@ def _run_maybe_streamed(
                     tail.pop(0)
         rc = proc.wait()
     except BaseException:
-        if job:
-            close_h = getattr(_resources_mod, "_close_win_handle", None)
-            if callable(close_h):
-                close_h(job)
-            job = None
-        terminate_process_tree(proc.pid)
         try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
+            if proc.poll() is None:
+                terminate_process_tree(proc.pid, expected_start_id=proc_start)
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                close_job_once()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            else:
+                close_job_once()
+        finally:
+            close_job_once()
         raise
     finally:
         done_ev.set()
@@ -2510,7 +2562,7 @@ def _run_maybe_streamed(
             except OSError:
                 pass
         if proc.poll() is None:
-            terminate_process_tree(proc.pid)
+            terminate_process_tree(proc.pid, expected_start_id=proc_start)
             try:
                 proc.wait(timeout=5)
             except Exception:
@@ -2520,10 +2572,7 @@ def _run_maybe_streamed(
                 proc_hook(None)
             except Exception:
                 pass
-        if job:
-            close_h = getattr(_resources_mod, "_close_win_handle", None)
-            if callable(close_h):
-                close_h(job)
+        close_job_once()
 
     if (cancelled or timed_out or (cancel_event is not None and cancel_event.is_set())) and lock_cleanup_repos:
         for lrepo in lock_cleanup_repos:
@@ -4989,6 +5038,12 @@ def _populate_worktree_dir(
     converting_oma = self_contained and (w_oma / ".git").is_file()
     converting_fc = self_contained and (cfg.paths.fc_root / ".git").exists() and (w_fc / ".git").is_file()
     converting_pkgs = self_contained and is_link_or_junction(w_fc_pkgs)
+    rebuilding_missing_pkgs = (
+        self_contained
+        and bool(fc_packages_target and (fc_packages_target / "mathlib").is_dir())
+        and (w_fc / ".git").exists()
+        and (not os.path.lexists(_win_long_path(w_fc_pkgs)))
+    )
     deconverting_pkgs = (
         is_submitter
         and (not self_contained)
@@ -5013,7 +5068,7 @@ def _populate_worktree_dir(
             _run([git_bin, *_git_win_flags(), "-C", str(root_repo), "worktree", "prune"], check=False, capture=True, timeout=30)
 
     # Guard live submitters, batch locks, and active compiles before converting/deconverting submitter layouts
-    if converting_oma or converting_fc or converting_pkgs or deconverting_pkgs:
+    if converting_oma or converting_fc or converting_pkgs or deconverting_pkgs or rebuilding_missing_pkgs:
         dstat = daemon_status(cfg, only="submitter")
         running_subs = [str(d.get("name")) for d in dstat.get("daemons", []) if d.get("running")]
         if running_subs:
@@ -6001,12 +6056,61 @@ def _matches_temp_patterns(name: str, prefixes: tuple[str, ...], suffix: str = "
     return any(name.startswith(pref) and name.endswith(suffix) for pref in prefixes)
 
 
+def _preserve_corrupt_config_copy(cfg_path: Path) -> Path:
+    """Atomically save a corrupt config file to a collision-safe `.corrupt.<ts>` sibling (mode 0o600)."""
+    if is_link_or_junction(cfg_path):
+        raise ValueError(f"Refusing to preserve symlink/junction config file: {cfg_path}")
+    raw_corrupt = cfg_path.read_bytes()
+    ts_tag = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    base_name = f"{cfg_path.name}.corrupt.{ts_tag}"
+    corrupt_copy = cfg_path.with_name(base_name)
+    if os.path.lexists(str(corrupt_copy)):
+        for idx in range(1, 100):
+            cand = cfg_path.with_name(f"{base_name}.{idx}")
+            if not os.path.lexists(str(cand)):
+                corrupt_copy = cand
+                break
+        else:
+            corrupt_copy = cfg_path.with_name(f"{base_name}.{secrets.token_hex(4)}")
+    if is_link_or_junction(corrupt_copy):
+        raise ValueError(f"Refusing to write corrupt backup through symlink/junction: {corrupt_copy}")
+    atomic_write_bytes(corrupt_copy, raw_corrupt, mode=0o600)
+    return corrupt_copy
+
+
+def _read_repo_remote_url(
+    git_bin: str,
+    repo_dir: Path,
+    remote_name: str,
+    *,
+    boundary_root: Path | None = None,
+) -> str:
+    """Read a repository remote URL safely (fast-pathing `origin` without spawning git when possible)."""
+    if remote_name == "origin":
+        fast = _read_git_origin_url_fast(repo_dir, boundary_root=boundary_root)
+        if fast:
+            return fast
+    try:
+        r = _run(
+            [git_bin, *_git_win_flags(), "-C", str(repo_dir), "remote", "get-url", remote_name],
+            check=False,
+            capture=True,
+            timeout=5,
+        )
+        if r.returncode == 0:
+            return (r.stdout or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def recover_interrupted_workspace(
     cfg: FleetConfig,
     *,
     repair_corrupt_config: bool = False,
     include_broken_repos: bool = False,
     skip_valid_repo_repair: bool = False,
+    defer_bwrap_submitter_repair: bool = False,
     ignore_own_lock: bool = False,
     dry_run: bool = False,
     log_cb: Callable[[str], None] | None = None,
@@ -6017,6 +6121,7 @@ def recover_interrupted_workspace(
     fixed: list[str] = []
     cleaned: list[str] = []
     manual_review: list[str] = []
+    advisory: list[str] = []
     errors: list[str] = []
     ws_root = cfg.paths.root
 
@@ -6039,6 +6144,7 @@ def recover_interrupted_workspace(
             "fixed": fixed,
             "cleaned": cleaned,
             "manual_review": manual_review,
+            "advisory": advisory,
             "errors": errors,
         }
 
@@ -6076,7 +6182,17 @@ def recover_interrupted_workspace(
             return _report(skipped=True, reason="empty_workspace")
 
     # 1. Respect any live provisioning lock; serialize recovery & stale-lock reaping under `.provision.lock`
-    lock_live, _lock_path, lock_exists = _is_provision_lock_live(cfg, ignore_own_pid=ignore_own_lock)
+    lock_info = _is_provision_lock_live(cfg, ignore_own_pid=ignore_own_lock)
+    if isinstance(lock_info, tuple):
+        lock_live = bool(lock_info[0]) if len(lock_info) >= 1 else False
+        lock_exists = (
+            bool(lock_info[2])
+            if len(lock_info) >= 3
+            else os.path.lexists(str(cfg.paths.claims_dir / ".provision.lock"))
+        )
+    else:
+        lock_live = bool(lock_info)
+        lock_exists = os.path.lexists(str(cfg.paths.claims_dir / ".provision.lock"))
     if lock_live:
         return _report(skipped=True, reason="provision_in_progress")
 
@@ -6351,6 +6467,27 @@ def recover_interrupted_workspace(
                 except OSError as exc:
                     errors.append(f"Could not remove {rel_tp}: {exc}")
 
+        # 2b. Recover dead-PID JSONL rotation temp files (.rot.tmp / .old.tmp) under claims/
+        if os.path.lexists(str(cfg.paths.claims_dir)):
+            rot_rep = recover_orphaned_jsonl_rotation_temps(cfg.paths.claims_dir, dry_run=dry_run)
+            for msg in rot_rep.get("recovered") or []:
+                fixed.append(msg)
+                if not dry_run:
+                    _emit(f"[recover] {msg}")
+            for msg in rot_rep.get("removed_old") or []:
+                cleaned.append(msg)
+                if not dry_run:
+                    _emit(f"[recover] {msg}")
+            for skipped_item in rot_rep.get("skipped_live") or []:
+                msg = f"Skipped active/recent JSONL rotation temp: {skipped_item}"
+                advisory.append(msg)
+                if not dry_run:
+                    _emit(f"[recover] {msg}")
+            for w_msg in rot_rep.get("warnings") or []:
+                errors.append(w_msg)
+                if not dry_run:
+                    _emit(f"[recover] {w_msg}")
+
         # 3. Stale .git/*.lock files across root and standalone worker checkouts (avoid double-scanning linked worktrees)
         git_lock_max_age = _IDLE_PROVISION_GIT_LOCK_MIN_AGE_SEC if (not send_lock_live and not compiles_active) else _stale_git_lock_age_sec(cfg)
         git_repos: list[tuple[Path, bool, bool]] = [(cfg.paths.oma_root, True, True), (cfg.paths.fc_root, False, True)]
@@ -6417,15 +6554,24 @@ def recover_interrupted_workspace(
                     )
                     if is_sc_bad:
                         rel_p = _rel(pkgs)
-                        msg = (
-                            f"Self-contained bwrap submitter {w_dir.name} is missing or symlinks {rel_p}; "
-                            "re-run `lts-fleet init` (after stopping submitters) to rebuild it."
-                        )
-                        if dry_run:
-                            fixed.append(f"Invalid bwrap packages layout: {rel_p}")
+                        if defer_bwrap_submitter_repair:
+                            defer_msg = (
+                                f"Deferred self-contained bwrap submitter {w_dir.name} packages rebuild "
+                                f"({rel_p}) to worktree provisioning."
+                            )
+                            advisory.append(defer_msg)
+                            if not dry_run:
+                                _emit(f"[recover] {defer_msg}")
                         else:
-                            manual_review.append(msg)
-                            _emit(f"[recover] {msg}")
+                            msg = (
+                                f"Self-contained bwrap submitter {w_dir.name} is missing or symlinks {rel_p}; "
+                                "re-run `lts-fleet init` (after stopping submitters) to rebuild it."
+                            )
+                            if dry_run:
+                                fixed.append(f"Invalid bwrap packages layout: {rel_p}")
+                            else:
+                                manual_review.append(msg)
+                                _emit(f"[recover] {msg}")
                     continue
                 is_link = is_link_or_junction(pkgs)
                 pkgs_exists_lex = os.path.lexists(_win_long_path(pkgs))
@@ -6508,16 +6654,27 @@ def recover_interrupted_workspace(
                     manual_review.append(f"Skipped corrupt-config check: timed out acquiring {cfg_lock_path.name}")
                 elif not is_link_or_junction(cfg.config_path) and cfg.config_path.is_file():
                     cfg_corrupt_exc: Exception | None = None
+                    cfg_read_os_exc: OSError | None = None
                     try:
                         raw_txt = cfg.config_path.read_text(encoding="utf-8-sig")
                         raw_obj = json.loads(raw_txt, parse_constant=_config_mod._reject_json_constant)
                         if not isinstance(raw_obj, dict):
                             raise ValueError("fleet.config.json root must be a JSON object")
                         FleetConfig._normalize_data(raw_obj)
-                    except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
+                    except OSError as exc:
+                        cfg_read_os_exc = exc
+                    except (json.JSONDecodeError, ValueError, TypeError) as exc:
                         cfg_corrupt_exc = exc
 
-                    if cfg_corrupt_exc is not None:
+                    if cfg_read_os_exc is not None:
+                        msg = (
+                            f"Transient read error checking {cfg.config_path.name} "
+                            f"(left untouched without backup rollback): {cfg_read_os_exc}"
+                        )
+                        errors.append(msg)
+                        if not dry_run:
+                            _emit(f"[recover] {msg}")
+                    elif cfg_corrupt_exc is not None:
                         bak_path = cfg.config_path.with_suffix(".json.bak")
                         bak_valid_bytes: bytes | None = None
                         if bak_path.is_file() and not is_link_or_junction(bak_path):
@@ -6537,15 +6694,7 @@ def recover_interrupted_workspace(
                                 fixed.append(f"Would restore corrupt {cfg.config_path.name} from {bak_path.name}")
                             else:
                                 try:
-                                    ts_tag = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-                                    corrupt_copy = cfg.config_path.with_name(f"{cfg.config_path.name}.corrupt.{ts_tag}")
-                                    if not is_link_or_junction(cfg.config_path) and not is_link_or_junction(corrupt_copy):
-                                        shutil.copy2(cfg.config_path, corrupt_copy)
-                                        if sys.platform != "win32":
-                                            try:
-                                                os.chmod(corrupt_copy, 0o600)
-                                            except OSError:
-                                                pass
+                                    corrupt_copy = _preserve_corrupt_config_copy(cfg.config_path)
                                     atomic_write_bytes(cfg.config_path, bak_valid_bytes, mode=0o600)
                                     msg = (
                                         f"Restored corrupt {cfg.config_path.name} from {bak_path.name} "
@@ -6553,7 +6702,7 @@ def recover_interrupted_workspace(
                                     )
                                     fixed.append(msg)
                                     _emit(f"[recover] {msg}")
-                                except OSError as exc:
+                                except (OSError, ValueError) as exc:
                                     errors.append(f"Could not restore {cfg.config_path.name}: {exc}")
                         else:
                             msg = (
@@ -7916,6 +8065,7 @@ def provision_workspace(
                 cfg,
                 include_broken_repos=True,
                 skip_valid_repo_repair=True,
+                defer_bwrap_submitter_repair=True,
                 ignore_own_lock=True,
                 log_cb=emit,
                 cancel_event=cancel_event,
@@ -7941,6 +8091,11 @@ def provision_workspace(
                 if _lazy_stage_git_env[0] is None:
                     _lazy_stage_git_env[0] = _github_git_env(cfg)
                 return _lazy_stage_git_env[0]
+
+            def _repos_hb(label: str, el: float) -> None:
+                emit(f"[clone:{label}] Still downloading ({int(el)}s elapsed)...")
+                _stage("repos", "running", f"Downloading repositories ({int(el)}s elapsed)...")
+
             need_oma = not (
                 _resolve_git_dir(cfg.paths.oma_root, boundary_root=cfg.paths.root) is not None
                 and (cfg.paths.oma_root / "tools" / "oma.sh").is_file()
@@ -7950,6 +8105,185 @@ def provision_workspace(
                 and _fc_checkout_is_complete(cfg.paths.fc_root)
             )
             oma_just_cloned = False
+
+            # Attempt authenticated in-place repair on valid partial root repos matching the expected
+            # GitHub remote slug before falling back to `_atomic_clone()`, preserving `.lake/packages`
+            # and avoiding spurious replacement blocks when local user work exists in `open-math-agents`.
+            if (
+                need_oma
+                and os.path.lexists(str(cfg.paths.oma_root))
+                and not is_link_or_junction(cfg.paths.oma_root)
+                and not _has_live_batch_lock(cfg.paths.oma_root, cfg=cfg)
+                and _git_dir_is_valid(git_bin, cfg.paths.oma_root, boundary_root=cfg.paths.root)
+                and _git_rev_parse(git_bin, cfg.paths.oma_root, "HEAD", boundary_root=cfg.paths.root)
+            ):
+                oma_origin_slug = _github_repo_slug(
+                    _read_repo_remote_url(git_bin, cfg.paths.oma_root, "origin", boundary_root=cfg.paths.root)
+                )
+                oma_upstream_slug = _github_repo_slug(
+                    _read_repo_remote_url(git_bin, cfg.paths.oma_root, "upstream", boundary_root=cfg.paths.root)
+                )
+                oma_up_expected = _github_repo_slug(OMA_UPSTREAM_URL)
+                oma_expected_slugs = {oma_up_expected} if oma_up_expected else set()
+                if is_valid_github_handle(gh_handle):
+                    oma_expected_slugs.add(f"{gh_handle.lower()}/open-math-agents")
+                if (
+                    (oma_up_expected and oma_upstream_slug == oma_up_expected)
+                    or (oma_origin_slug is not None and oma_origin_slug in oma_expected_slugs)
+                ):
+                    # Verify no submitter daemons are running and no tracked proof/reduction/statement
+                    # edits exist before force-checking out HEAD in place; otherwise fall through to
+                    # `_check_oma_replace_guard` so local tracked work is preserved.
+                    can_repair_oma = True
+                    try:
+                        dstat_oma = daemon_status(cfg, only="submitter")
+                        if any(
+                            d.get("running") or d.get("unverifiable")
+                            for d in dstat_oma.get("daemons", [])
+                            if isinstance(d, dict)
+                        ):
+                            can_repair_oma = False
+                    except Exception:
+                        can_repair_oma = False
+                    if can_repair_oma:
+                        try:
+                            st_oma = _run(
+                                [
+                                    git_bin,
+                                    *_git_win_flags(),
+                                    "-C",
+                                    str(cfg.paths.oma_root),
+                                    "status",
+                                    "--porcelain",
+                                    "--untracked-files=no",
+                                    "--",
+                                    "proofs",
+                                    "reductions",
+                                    "statements",
+                                ],
+                                check=False,
+                                capture=True,
+                                timeout=10,
+                            )
+                            if st_oma.returncode != 0 or bool((st_oma.stdout or "").strip()):
+                                can_repair_oma = False
+                        except Exception:
+                            can_repair_oma = False
+                    if can_repair_oma:
+                        emit("[repair] Restoring partial open-math-agents checkout in place...")
+                        try:
+                            _clear_stale_git_locks(
+                                cfg.paths.oma_root,
+                                max_age_sec=_stale_git_lock_age_sec(cfg),
+                                force_static=False,
+                                boundary_root=cfg.paths.root,
+                            )
+                            _configure_sparse_oma(
+                                git_bin,
+                                cfg.paths.oma_root,
+                                include_content_dirs=False,
+                                include_root_content=True,
+                                do_checkout=True,
+                                cfg=cfg,
+                                env=_get_stage_git_env(),
+                                log_cb=log_cb,
+                                cancel_event=cancel_event,
+                                proc_hook=proc_hook,
+                                heartbeat_cb=lambda el: _repos_hb("oma", el),
+                            )
+                            if (cfg.paths.oma_root / "tools" / "oma.sh").is_file():
+                                need_oma = False
+                                emit("[repair] Restored open-math-agents checkout in place.")
+                            else:
+                                w_msg = (
+                                    "[warn] In-place repair of open-math-agents left tools/oma.sh missing; "
+                                    "falling back to fresh clone."
+                                )
+                                emit_err(w_msg)
+                                warnings.append(w_msg)
+                        except Exception as exc:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise RuntimeError("Provisioning cancelled.") from exc
+                            w_msg = (
+                                f"[warn] In-place repair of open-math-agents failed "
+                                f"({sanitize_error_for_client(exc, max_len=160)}); falling back to fresh clone."
+                            )
+                            emit_err(w_msg)
+                            warnings.append(w_msg)
+
+            if (
+                need_fc
+                and os.path.lexists(str(cfg.paths.fc_root))
+                and not is_link_or_junction(cfg.paths.fc_root)
+                and _git_dir_is_valid(git_bin, cfg.paths.fc_root, boundary_root=cfg.paths.root)
+                and _git_rev_parse(git_bin, cfg.paths.fc_root, "HEAD", boundary_root=cfg.paths.root)
+            ):
+                fc_origin_slug = _github_repo_slug(
+                    _read_repo_remote_url(git_bin, cfg.paths.fc_root, "origin", boundary_root=cfg.paths.root)
+                )
+                fc_upstream_slug = _github_repo_slug(
+                    _read_repo_remote_url(git_bin, cfg.paths.fc_root, "upstream", boundary_root=cfg.paths.root)
+                )
+                fc_expected_slug = _github_repo_slug(FC_UPSTREAM_URL)
+                if fc_expected_slug and fc_expected_slug in (fc_origin_slug, fc_upstream_slug):
+                    emit("[repair] Restoring partial formal-conjectures checkout in place...")
+                    try:
+                        _clear_stale_git_locks(
+                            cfg.paths.fc_root,
+                            max_age_sec=_stale_git_lock_age_sec(cfg),
+                            force_static=False,
+                            boundary_root=cfg.paths.root,
+                        )
+                        repaired_fc = False
+                        pin_fc_early = (
+                            _read_pinned_fc_commit(cfg.paths.oma_root)
+                            if (cfg.paths.oma_root / "tools" / "oma.sh").is_file()
+                            else ""
+                        )
+                        if pin_fc_early:
+                            repaired_fc = _sync_fc_to_pinned_commit(
+                                git_bin,
+                                cfg.paths.fc_root,
+                                pin_fc_early,
+                                cfg=cfg,
+                                log_cb=log_cb,
+                                cancel_event=cancel_event,
+                                proc_hook=proc_hook,
+                            )
+                        if not repaired_fc:
+                            rc_fc_rep = _run_maybe_streamed(
+                                [git_bin, *_git_win_flags(), "-C", str(cfg.paths.fc_root), "checkout", "--force", "HEAD"],
+                                env=_get_stage_git_env(),
+                                check=False,
+                                log_cb=log_cb,
+                                cancel_event=cancel_event,
+                                proc_hook=proc_hook,
+                                heartbeat_cb=lambda el: _repos_hb("fc", el),
+                                stall_timeout_sec=120.0,
+                                timeout_sec=300.0,
+                                lock_cleanup_repos=(cfg.paths.fc_root,),
+                                lock_cleanup_boundary=cfg.paths.root,
+                            )
+                            repaired_fc = rc_fc_rep == 0 and _fc_checkout_is_complete(cfg.paths.fc_root)
+                        if repaired_fc:
+                            need_fc = False
+                            emit("[repair] Restored formal-conjectures checkout in place.")
+                        else:
+                            w_msg = (
+                                "[warn] In-place repair of formal-conjectures left an incomplete checkout; "
+                                "falling back to fresh clone."
+                            )
+                            emit_err(w_msg)
+                            warnings.append(w_msg)
+                    except Exception as exc:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise RuntimeError("Provisioning cancelled.") from exc
+                        w_msg = (
+                            f"[warn] In-place repair of formal-conjectures failed "
+                            f"({sanitize_error_for_client(exc, max_len=160)}); falling back to fresh clone."
+                        )
+                        emit_err(w_msg)
+                        warnings.append(w_msg)
 
             if need_oma and os.path.lexists(str(cfg.paths.oma_root)):
                 guard_msg = _check_oma_replace_guard(cfg, cfg.paths.oma_root, "open-math-agents", git_bin=git_bin)
@@ -7984,10 +8318,6 @@ def provision_workspace(
                         warnings.append(w_msg)
                 else:
                     fork_sync_ok[0] = False
-
-            def _repos_hb(label: str, el: float) -> None:
-                emit(f"[clone:{label}] Still downloading ({int(el)}s elapsed)...")
-                _stage("repos", "running", f"Downloading repositories ({int(el)}s elapsed)...")
 
             def _clone_oma(ev: threading.Event | None = cancel_event) -> None:
                 emit(f"[clone] Cloning {OMA_UPSTREAM_URL} (lightweight shallow clone)...")
@@ -8647,6 +8977,7 @@ def run_init(
     skip_clone: bool = False,
     skip_cache: bool = False,
     generate_ssh_key: bool = False,
+    replace_corrupt_config: bool = False,
 ) -> int:
     """Initialize a complete single-system LeftToSolve multi-agent workspace idempotently."""
     # Reject explicitly passed invalid --handle immediately rather than falling back to saved config
@@ -8672,6 +9003,110 @@ def run_init(
             f"[info] Detected legacy v1 {cfg.config_path.name}; migrating to schema_version "
             f"{CONFIG_SCHEMA_VERSION} (raw backup: {cfg.config_path.name}.v1.bak)."
         )
+
+    # Protect a corrupt fleet.config.json before applying defaults or saving: attempt backup restore first.
+    replaced_corrupt_cfg = False
+    corrupt_reason = (cfg.load_error or "").strip()
+    if (
+        not corrupt_reason
+        and v1_raw_bytes is None
+        and os.path.lexists(str(cfg.config_path))
+        and not is_link_or_junction(cfg.config_path)
+        and cfg.config_path.is_file()
+    ):
+        try:
+            raw_chk = cfg.config_path.read_text(encoding="utf-8-sig")
+            parsed_chk = json.loads(raw_chk, parse_constant=_config_mod._reject_json_constant)
+            if not isinstance(parsed_chk, dict):
+                raise ValueError("fleet.config.json root must be a JSON object")
+            FleetConfig._normalize_data(parsed_chk)
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            corrupt_reason = f"Corrupt {cfg.config_path.name}: {exc}"
+        except OSError as exc:
+            print(f"ERROR: Could not read {cfg.config_path}: {exc}", file=sys.stderr)
+            return 1
+
+    if corrupt_reason:
+        if is_link_or_junction(cfg.config_path):
+            print(f"ERROR: Refusing to initialize symlink/junction config file: {cfg.config_path}", file=sys.stderr)
+            return 1
+        rec_cfg = recover_interrupted_workspace(
+            cfg,
+            dry_run=False,
+            repair_corrupt_config=True,
+        )
+        if rec_cfg.get("skipped"):
+            print(
+                f"ERROR: Cannot recover corrupt {cfg.config_path.name} "
+                f"(recovery skipped: {rec_cfg.get('reason') or 'busy'}).",
+                file=sys.stderr,
+            )
+            return 1
+        if rec_cfg.get("errors"):
+            for r_err in rec_cfg.get("errors") or []:
+                print(f"ERROR: {r_err}", file=sys.stderr)
+            return 1
+        try:
+            reloaded_cfg = FleetConfig.load(explicit_path=cfg.config_path, allow_corrupt=True)
+        except ValueError as exc:
+            print(f"ERROR: Could not reload {cfg.config_path}: {exc}", file=sys.stderr)
+            return 1
+        if not reloaded_cfg.load_error:
+            cfg.data = reloaded_cfg.data
+            cfg.config_warnings = reloaded_cfg.config_warnings
+            cfg._loaded_data_snapshot = reloaded_cfg._loaded_data_snapshot
+            cfg.load_error = ""
+            cfg.paths = reloaded_cfg.paths
+            cfg._stat_key = reloaded_cfg._stat_key
+            for f_msg in rec_cfg.get("fixed") or []:
+                print(f"[info] {f_msg}")
+        else:
+            allow_replace = bool(replace_corrupt_config)
+            if not allow_replace:
+                if non_interactive:
+                    print(
+                        f"ERROR: {cfg.config_path} is corrupt ({reloaded_cfg.load_error}) and no valid "
+                        f"{cfg.config_path.name}.bak backup could be restored. Refusing to silently overwrite it. "
+                        "Repair the JSON manually, restore a backup, or re-run interactively to confirm replacement.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                print(
+                    f"[warn] {cfg.config_path} is corrupt ({reloaded_cfg.load_error}) and no valid "
+                    f"{cfg.config_path.name}.bak backup was found.",
+                    file=sys.stderr,
+                )
+                try:
+                    confirm = input(
+                        f"Preserve a copy at {cfg.config_path.name}.corrupt.<ts> and replace it with a fresh config? [y/N]: "
+                    ).strip().lower()
+                except EOFError:
+                    confirm = ""
+                if confirm not in ("y", "yes"):
+                    print(
+                        f"ERROR: Aborted to preserve corrupt {cfg.config_path}. "
+                        "Repair the JSON manually or re-run and confirm replacement.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                allow_replace = True
+            if allow_replace and os.path.lexists(str(cfg.config_path)) and cfg.config_path.is_file():
+                cfg_lock_path = cfg.config_path.with_name(cfg.config_path.name + ".lock")
+                with file_lock(cfg_lock_path, timeout_sec=5.0, poll_sec=0.02) as have_cfg_lock:
+                    if not have_cfg_lock:
+                        print(
+                            f"ERROR: Timed out acquiring {cfg_lock_path.name} before preserving corrupt config.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    try:
+                        corrupt_copy = _preserve_corrupt_config_copy(cfg.config_path)
+                        print(f"[info] Preserved corrupt config copy at {corrupt_copy.name}")
+                    except (OSError, ValueError) as exc:
+                        print(f"ERROR: Could not preserve corrupt {cfg.config_path.name}: {exc}", file=sys.stderr)
+                        return 1
+            cfg.load_error = ""
+            replaced_corrupt_cfg = True
 
     snap = probe_host()
     print("=== LeftToSolve Fleet Setup Wizard (Single-System Edition) ===")
@@ -8721,7 +9156,7 @@ def run_init(
         agg = "balanced"
 
     budget = compute_budget(agg, host=snap)
-    has_existing_cfg = cfg.config_path.is_file() or v1_raw_bytes is not None
+    has_existing_cfg = (cfg.config_path.is_file() and not replaced_corrupt_cfg) or v1_raw_bytes is not None
     saved_w = cfg.worker_count if has_existing_cfg else 0
     saved_s = cfg.submitter_count if has_existing_cfg else 0
     default_w = workers or (len(worker_names) if worker_names else 0) or saved_w or budget.recommended_workers

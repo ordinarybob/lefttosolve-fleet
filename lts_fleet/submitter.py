@@ -100,6 +100,7 @@ from .lean_ops import (
     index_track_upstream_statement,
     lean_mod_name,
     prerequisite_chain,
+    read_oma_git_blob,
     run_upstream_lint,
     strip_lean_comments,
 )
@@ -2191,13 +2192,39 @@ def _backend_has_local_verify_capability(backend: Any) -> bool:
     return False
 
 
+class _SyntheticLocalScopeBackend:
+    name = "local"
+
+
+_SYNTHETIC_LOCAL_SCOPE_BACKEND = _SyntheticLocalScopeBackend()
+
+
+def _is_remote_verify_result(vres: Any) -> bool:
+    """Return True when `vres` executed on a remote backend rather than locally."""
+    b_name = str(getattr(vres, "backend_name", "") or "").strip().lower()
+    if not b_name or b_name == "local":
+        return False
+    if b_name == "hybrid":
+        node_id = str(getattr(vres, "node_id", "") or "").strip().lower()
+        if node_id == "local":
+            return False
+    return True
+
+
 def _verify_cache_scopes_for_backend(cfg: FleetConfig, backend: Any) -> list[tuple[str, str]]:
-    """Return candidate `(backend_name, scope_digest)` pairs for cache lookup (handles Hybrid child nodes)."""
+    """Return candidate `(backend_name, scope_digest)` pairs for cache lookup (handles Hybrid child nodes & fallback_local)."""
     b_name, b_scope = _verify_cache_backend_scope(cfg, backend)
-    if b_name != "hybrid":
-        return [(b_name, b_scope)]
     scopes: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
+    if b_name != "hybrid":
+        scopes.append((b_name, b_scope))
+        seen.add((b_name, b_scope))
+        if b_name != "local" and bool(getattr(backend, "fallback_local", False)):
+            loc_pair = _verify_cache_backend_scope(cfg, _SYNTHETIC_LOCAL_SCOPE_BACKEND)
+            if loc_pair not in seen:
+                seen.add(loc_pair)
+                scopes.append(loc_pair)
+        return scopes
     nodes = getattr(backend, "_nodes", None)
     if isinstance(nodes, (list, tuple)):
         for n in nodes:
@@ -2209,6 +2236,11 @@ def _verify_cache_scopes_for_backend(cfg: FleetConfig, backend: Any) -> list[tup
                 if c_pair not in seen:
                     seen.add(c_pair)
                     scopes.append(c_pair)
+    if bool(getattr(backend, "fallback_local", False)):
+        loc_pair = _verify_cache_backend_scope(cfg, _SYNTHETIC_LOCAL_SCOPE_BACKEND)
+        if loc_pair not in seen:
+            seen.add(loc_pair)
+            scopes.append(loc_pair)
     if (b_name, b_scope) not in seen:
         scopes.append((b_name, b_scope))
     return scopes
@@ -2223,6 +2255,15 @@ def _verify_cache_save_scope(
     cache_backend_name, cache_backend_scope = _verify_cache_backend_scope(cfg, backend)
     vres_backend = str(getattr(vres, "backend_name", "") or "").strip().lower()
     vres_node = str(getattr(vres, "node_id", "") or "").strip()
+    vres_fallback_from = str(getattr(vres, "fallback_from", "") or "").strip().lower()
+    is_local_fallback = (
+        vres_backend == "local"
+        and (not vres_node or vres_node == "local")
+        and (
+            (bool(vres_fallback_from) and (not cache_backend_name or vres_fallback_from == cache_backend_name))
+            or bool(getattr(backend, "fallback_local", False))
+        )
+    )
     if cache_backend_name == "hybrid":
         nodes = getattr(backend, "_nodes", None)
         if isinstance(nodes, (list, tuple)):
@@ -2234,7 +2275,11 @@ def _verify_cache_save_scope(
                 c_name, c_scope = _verify_cache_backend_scope(cfg, child_be)
                 if (not vres_node or n_id == vres_node) and (not vres_backend or c_name == vres_backend):
                     return (c_name, c_scope)
+        if is_local_fallback:
+            return _verify_cache_backend_scope(cfg, _SYNTHETIC_LOCAL_SCOPE_BACKEND)
         return None
+    if is_local_fallback and cache_backend_name != "local":
+        return _verify_cache_backend_scope(cfg, _SYNTHETIC_LOCAL_SCOPE_BACKEND)
     expected_node = str(getattr(backend, "node_id", "") or "").strip()
     if (
         (not cache_backend_name or not vres_backend or vres_backend == cache_backend_name)
@@ -2344,6 +2389,7 @@ def _collect_item_prereq_hashes(
     file_bytes: bytes | None = None,
     git_bin: str = "git",
     cache_ctx: dict[str, Any] | None = None,
+    cfg: FleetConfig | None = None,
 ) -> dict[str, str]:
     """Hash statement, ancestor reductions, toolchain, lint, catalog, problem metadata, and FormalConjectures deps."""
     pid = validate_problem_id(item_id)
@@ -2370,6 +2416,9 @@ def _collect_item_prereq_hashes(
     )
     fc_imports_cache: dict[str, list[Path]] = (
         ctx_bucket.setdefault("fc_imports", {}) if ctx_bucket is not None else {}
+    )
+    anc_blob_cache: dict[str, bytes | str | None] = (
+        ctx_bucket.setdefault("anc_blobs", {}) if ctx_bucket is not None else {}
     )
 
     def _hash_if_file(key: str, path: Path, *, use_cache: bool = False) -> None:
@@ -2421,10 +2470,53 @@ def _collect_item_prereq_hashes(
         except OSError:
             pass
 
-    for anc_id in correction_ancestor_ids(root_id):
-        anc_stmt = oma_dir / "statements" / f"{anc_id}.lean"
-        if anc_stmt.is_file():
-            _hash_if_file(f"statements/{anc_id}.lean", anc_stmt)
+    ancestors = correction_ancestor_ids(root_id)
+    if ancestors:
+        anc_fallbacks: list[Path] = []
+        if cfg is not None:
+            oma_root = getattr(getattr(cfg, "paths", None), "oma_root", None)
+            if oma_root is not None:
+                anc_fallbacks.append(Path(oma_root))
+        try:
+            oma_res = oma_dir.resolve() if not is_unc_or_network_path(oma_dir) else oma_dir
+            if oma_res.parent.parent.name == "workers":
+                root_oma = oma_res.parent.parent.parent / "open-math-agents"
+                if root_oma.is_dir() and not is_link_or_junction(root_oma):
+                    anc_fallbacks.append(root_oma)
+        except (OSError, RuntimeError):
+            pass
+        for anc_id in ancestors:
+            anc_rel = f"statements/{anc_id}.lean"
+            anc_stmt = oma_dir / "statements" / f"{anc_id}.lean"
+            if is_link_or_junction(anc_stmt.parent) or is_link_or_junction(anc_stmt):
+                continue
+            try:
+                anc_nonempty_on_disk = anc_stmt.is_file() and anc_stmt.stat().st_size > 0
+            except OSError:
+                anc_nonempty_on_disk = False
+            if anc_nonempty_on_disk:
+                _hash_if_file(anc_rel, anc_stmt)
+                continue
+            if ctx_bucket is not None and anc_rel in anc_blob_cache:
+                anc_blob = anc_blob_cache[anc_rel]
+            else:
+                anc_blob = read_oma_git_blob(
+                    oma_dir,
+                    anc_rel,
+                    git_bin=git_bin,
+                    fallback_dirs=anc_fallbacks or None,
+                )
+                if ctx_bucket is not None:
+                    anc_blob_cache[anc_rel] = anc_blob
+            if anc_blob is not None:
+                anc_bytes = (
+                    anc_blob.encode("utf-8")
+                    if isinstance(anc_blob, str)
+                    else bytes(anc_blob)
+                )
+                hashes[anc_rel] = hashlib.sha256(anc_bytes).hexdigest()
+            elif anc_stmt.is_file():
+                _hash_if_file(anc_rel, anc_stmt)
 
     for rid in reds:
         if rid == pid:
@@ -6155,6 +6247,7 @@ def _process_atomic_multi_bundle(
                 file_bytes=file_bytes,
                 git_bin=git_bin,
                 cache_ctx=prereq_cache_ctx,
+                cfg=cfg,
             )
             earlier_hashes = _relevant_earlier_hashes(pid, file_bytes, earlier_items)
             cached_entry: dict[str, Any] | None = None
@@ -8631,6 +8724,7 @@ def run_submitter_daemon(
                                         _be_name_single = str(getattr(backend, "name", "local") or "local")
                                         use_offline_check_only = _backend_offline_check_only_verify(backend)
                                         single_cache_hit_entry: dict[str, Any] | None = None
+                                        single_cache_hit_backend = ""
                                         single_prereq_hashes: dict[str, str] = {}
                                         single_scopes = (
                                             _verify_cache_scopes_for_backend(cfg, backend)
@@ -8645,6 +8739,7 @@ def run_submitter_daemon(
                                                 fc_dir=sub_fc,
                                                 file_bytes=stage_bytes,
                                                 git_bin=single_git_bin,
+                                                cfg=cfg,
                                             )
                                             for sc_name, sc_digest in single_scopes:
                                                 s_ck = _atomic_item_cache_key(
@@ -8660,6 +8755,7 @@ def run_submitter_daemon(
                                                     cfg, s_ck, expected_bytes=stage_bytes
                                                 )
                                                 if single_cache_hit_entry is not None:
+                                                    single_cache_hit_backend = sc_name
                                                     break
                                         if single_cache_hit_entry is not None:
                                             vres = VerifyResult(
@@ -8667,9 +8763,16 @@ def run_submitter_daemon(
                                                 elapsed_sec=0.0,
                                                 wait_sec=0.0,
                                                 output="[cache-hit] verified <8h exact SHA-256",
-                                                backend_name=_be_name_single,
+                                                backend_name=single_cache_hit_backend or _be_name_single,
                                                 node_id=str(getattr(backend, "node_id", "local") or "local"),
                                                 transfer_batch=None,
+                                                via_backend=_be_name_single if _be_name_single == "hybrid" else "",
+                                                fallback_from=(
+                                                    _be_name_single
+                                                    if single_cache_hit_backend == "local"
+                                                    and _be_name_single not in ("", "local", "hybrid")
+                                                    else ""
+                                                ),
                                             )
                                         else:
                                             _track_single_ctx = (
@@ -8756,6 +8859,8 @@ def run_submitter_daemon(
                                                     backend_name=vres.backend_name,
                                                     node_id=getattr(vres, "node_id", "local"),
                                                     transfer_batch=None,
+                                                    via_backend=getattr(vres, "via_backend", ""),
+                                                    fallback_from=getattr(vres, "fallback_from", ""),
                                                 )
                                             else:
                                                 blob_sha = _git_blob_sha1(stage_bytes)
@@ -8776,6 +8881,8 @@ def run_submitter_daemon(
                                                     backend_name=vres.backend_name,
                                                     node_id=getattr(vres, "node_id", "local"),
                                                     transfer_batch=local_tb,
+                                                    via_backend=getattr(vres, "via_backend", ""),
+                                                    fallback_from=getattr(vres, "fallback_from", ""),
                                                 )
                                         if (
                                             vres.exit_code == 0
@@ -8792,7 +8899,7 @@ def run_submitter_daemon(
                                                 expected_problem_id=prob,
                                                 allowed_rel_paths={expected_rel},
                                             )
-                                            if inj_ok and vres.backend_name != "local":
+                                            if inj_ok and _is_remote_verify_result(vres):
                                                 post_queue_rels = _read_queue_tsv_rels(q_tsv_path)
                                                 unexpected_rels = sorted(
                                                     r for r in (post_queue_rels - pre_queue_rels) if r != expected_rel
@@ -9035,6 +9142,8 @@ def run_submitter_daemon(
                                                         backend_name=vres.backend_name,
                                                         node_id=getattr(vres, "node_id", "local"),
                                                         transfer_batch=getattr(vres, "transfer_batch", None),
+                                                        via_backend=getattr(vres, "via_backend", ""),
+                                                        fallback_from=getattr(vres, "fallback_from", ""),
                                                     )
 
                                     if inject_left_in_processing:
@@ -9072,7 +9181,7 @@ def run_submitter_daemon(
                                             )
                                         elif (
                                             vres.exit_code == 0
-                                            and vres.backend_name != "local"
+                                            and _is_remote_verify_result(vres)
                                             and not _batch_contains_rel_path(sub_oma, f"proofs/{prob}.lean")
                                             and not _NO_TRANSFER_OK_RE.search(vres.output or "")
                                         ):
@@ -9994,6 +10103,7 @@ def run_atomic_submit(
                     file_bytes=file_bytes,
                     git_bin=git_bin,
                     cache_ctx=verify_prereq_cache_ctx,
+                    cfg=cfg,
                 )
                 earlier_hashes = _relevant_earlier_hashes(pid, file_bytes, earlier_items)
                 cached: dict[str, Any] | None = None

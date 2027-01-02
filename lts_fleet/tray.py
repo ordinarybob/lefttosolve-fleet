@@ -157,6 +157,12 @@ class TraySnapshot:
     pool_running_count: int = 0
     overseer_running_count: int = 0
     snapshot_error: str = ""
+    status_warning: str = ""
+    workspace_error: str = ""
+
+
+def _snapshot_error_text(snap: TraySnapshot) -> str:
+    return snap.workspace_error or snap.status_warning or snap.snapshot_error
 
 
 def _has_running_processes(snap: TraySnapshot) -> bool:
@@ -194,7 +200,7 @@ def collect_tray_snapshot(service: Any) -> TraySnapshot:
         running_count = int(ds.get("running_total") or 0)
     pool_running_count = max(0, int(ds.get("pool_running_count") or 0))
     overseer_running_count = max(0, int(ds.get("overseer_running_count") or 0))
-    snapshot_error = sanitize_error_for_client(ds.get("error_summary") or "", max_len=240)
+    status_warning = sanitize_error_for_client(ds.get("error_summary") or "", max_len=240)
 
     hs = halt_state(cfg) or {}
     paused = bool(hs.get("paused"))
@@ -229,7 +235,9 @@ def collect_tray_snapshot(service: Any) -> TraySnapshot:
         state=state,
         pool_running_count=pool_running_count,
         overseer_running_count=overseer_running_count,
-        snapshot_error=snapshot_error,
+        snapshot_error=status_warning,
+        status_warning=status_warning,
+        workspace_error="",
     )
 
 
@@ -258,7 +266,7 @@ def format_tray_tooltip(snap: TraySnapshot) -> str:
     else:
         head = f"LeftToSolve Fleet — Services Stopped (0/{snap.total_count})"
 
-    if snap.snapshot_error:
+    if _snapshot_error_text(snap):
         head = f"{head} [stale]"
 
     tip = f"{head}\n{snap.workspace_name}"
@@ -286,7 +294,7 @@ def _service_status_label(snap: TraySnapshot) -> str:
         tags.append("Halted")
     if snap.paused:
         tags.append("Paused")
-    if snap.snapshot_error:
+    if _snapshot_error_text(snap):
         tags.append("Stale")
 
     if tags:
@@ -304,8 +312,9 @@ def build_tray_menu_spec(snap: TraySnapshot) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = [
         {"id": IDM_STATUS, "label": status_label, "enabled": False, "default": False},
     ]
-    if snap.snapshot_error:
-        err_text = _escape_menu_text(sanitize_error_for_client(snap.snapshot_error, max_len=96))
+    err_raw = _snapshot_error_text(snap)
+    if err_raw:
+        err_text = _escape_menu_text(sanitize_error_for_client(err_raw, max_len=96))
         items.append(
             {
                 "id": IDM_STATUS,
@@ -739,7 +748,7 @@ if sys.platform == "win32":
                 err_msg = self._set_last_error(str(exc) or "Failed to read workspace status.")
                 _logger.warning("Tray snapshot refresh failed: %s", err_msg)
                 if hasattr(self, "_snapshot") and (self._has_good_snapshot or self._snapshot.initialized):
-                    return replace(self._snapshot, snapshot_error=err_msg)
+                    return replace(self._snapshot, snapshot_error=err_msg, workspace_error=err_msg)
                 return TraySnapshot(
                     initialized=False,
                     workspace_name="LeftToSolve Fleet",
@@ -752,6 +761,8 @@ if sys.platform == "win32":
                     blocked_external=False,
                     state="stopped",
                     snapshot_error=err_msg,
+                    status_warning="",
+                    workspace_error=err_msg,
                 )
 
         def _make_nid(self, hwnd: int, flags: int, snap: TraySnapshot | None = None) -> _NOTIFYICONDATAW:
@@ -839,11 +850,11 @@ if sys.platform == "win32":
                     return os.path.normcase(os.path.normpath(raw_ws))
 
             def _check_ws_match(live_snap: TraySnapshot, action_label: str) -> bool:
-                if live_snap.snapshot_error:
+                if live_snap.workspace_error:
                     msg = self._set_last_error(
-                        f"Could not verify workspace before {action_label}: {live_snap.snapshot_error}"
+                        f"Could not verify workspace before {action_label}: {live_snap.workspace_error}"
                     )
-                    _logger.warning("Tray %s aborted on snapshot error: %s", action_label, msg)
+                    _logger.warning("Tray %s aborted on workspace error: %s", action_label, msg)
                     self._queue_balloon("Status unavailable", msg, error=True)
                     self.refresh_now()
                     return False
@@ -891,8 +902,11 @@ if sys.platform == "win32":
                 except Exception as exc:
                     errors.append(sanitize_error_for_client(exc, max_len=240) or "Failed to stop services.")
 
+                fallback_stop = bool(
+                    live_snap.status_warning or live_snap.workspace_error or live_snap.snapshot_error
+                )
                 need_pool_stop = (not handled_pools) and (
-                    live_snap.pool_running_count > 0 or bool(live_snap.snapshot_error)
+                    live_snap.pool_running_count > 0 or fallback_stop
                 )
                 if need_pool_stop and hasattr(self._service, "stop_pool"):
                     try:
@@ -916,7 +930,7 @@ if sys.platform == "win32":
                         )
 
                 need_overseer_stop = (not handled_overseers) and (
-                    live_snap.overseer_running_count > 0 or bool(live_snap.snapshot_error)
+                    live_snap.overseer_running_count > 0 or fallback_stop
                 )
                 if need_overseer_stop and hasattr(self._service, "stop_overseers"):
                     try:

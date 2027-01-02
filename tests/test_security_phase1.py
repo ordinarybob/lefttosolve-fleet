@@ -1808,7 +1808,7 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
         self.assertFalse(_matches_role("checking status of workers/solver-a/proofs/p1.lean", role="solver", worker="a"))
         self.assertTrue(_matches_role("Read solver-a.md and solve targets.", role="solver", worker="a"))
 
-        # 12. terminate_process_tree skips SIGKILL on POSIX when descendant captured start_id is empty
+        # 12. terminate_process_tree skips SIGTERM and SIGKILL on POSIX when descendant captured start_id is empty
         sent_signals: list[tuple[int, int]] = []
         with (
             mock.patch("lts_fleet.resources.sys.platform", "linux"),
@@ -1819,13 +1819,14 @@ class Phase1SecurityRegressionTests(unittest.TestCase):
             mock.patch("lts_fleet.resources.pid_is_alive", return_value=True),
         ):
             terminate_process_tree(99990, expected_start_id="start-root", grace_sec=0.0)
+        self.assertEqual([p for p, _ in sent_signals if p == 99991], [])
         if hasattr(signal, "SIGKILL"):
             sigkill_pids = [p for p, s in sent_signals if s == signal.SIGKILL]
             self.assertNotIn(99991, sigkill_pids)
             self.assertIn(99990, sigkill_pids)
+            self.assertEqual([s for p, s in sent_signals if p == 99990], [signal.SIGTERM, signal.SIGKILL])
         else:
-            # Windows lacks SIGKILL, so terminate_process_tree reuses SIGTERM for the follow-up kill.
-            self.assertEqual([p for p, _ in sent_signals if p == 99991], [99991])
+            # Windows lacks SIGKILL, so terminate_process_tree reuses SIGTERM for the follow-up kill on verified roots.
             self.assertEqual([p for p, _ in sent_signals if p == 99990], [99990, 99990])
 
         # 13. local_orphan_guard.ps1 guards -m lts_fleet against executable inside solver workspace

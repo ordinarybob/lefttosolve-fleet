@@ -774,6 +774,7 @@
   var boundElements = typeof WeakSet === "function" ? new WeakSet() : null;
   var boundFallback = boundElements ? null : [];
   var globalListenersBound = false;
+  var windowBlurBound = false;
   var pointerX = 0;
   var pointerY = 0;
   var isInitialized = false;
@@ -2193,6 +2194,37 @@
     }
   }
 
+  function endCanvasDrag(ev, canvasEl) {
+    if (!drag) return false;
+    if (ev && ev.pointerId !== undefined && ev.pointerId !== drag.pointerId) return false;
+    var canvas = canvasEl || getEl("sg-web-canvas");
+    var wasMoved = drag.moved;
+    var pid = drag.pointerId;
+    var wasCaptured = drag.captured && !(ev && ev.type === "lostpointercapture");
+    drag = null;
+    if (
+      wasCaptured &&
+      canvas &&
+      typeof canvas.releasePointerCapture === "function" &&
+      pid !== undefined
+    ) {
+      try {
+        canvas.releasePointerCapture(pid);
+      } catch (_err) {
+        // Ignore release errors.
+      }
+    }
+    updateCursor(canvas, hitTestNode(pointerX, pointerY));
+    if (wasMoved && ev && (ev.type === "pointerup" || ev.type === "pointercancel")) {
+      suppressNextClick = true;
+      setTimeout(function () {
+        suppressNextClick = false;
+      }, 0);
+    }
+    scheduleLoop();
+    return true;
+  }
+
   function bindEvents() {
     var canvas = getEl("sg-web-canvas");
     if (canvas && markBound(canvas)) {
@@ -2201,6 +2233,7 @@
       canvas.addEventListener("pointerdown", function (ev) {
         if (!state.active) return;
         if (ev.button !== undefined && ev.button !== 0) return;
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
         var rect = typeof canvas.getBoundingClientRect === "function"
           ? canvas.getBoundingClientRect()
           : { left: 0, top: 0 };
@@ -2229,6 +2262,7 @@
 
       canvas.addEventListener("pointermove", function (ev) {
         if (!state.active) return;
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
         var rect = typeof canvas.getBoundingClientRect === "function"
           ? canvas.getBoundingClientRect()
           : { left: 0, top: 0 };
@@ -2238,25 +2272,29 @@
         pointerY = py;
 
         if (drag && (ev.pointerId === undefined || ev.pointerId === drag.pointerId)) {
-          var dx = px - drag.lastX;
-          var dy = py - drag.lastY;
-          drag.lastX = px;
-          drag.lastY = py;
-          if (!drag.moved && Math.hypot(px - drag.startX, py - drag.startY) >= DRAG_THRESHOLD_PX) {
-            drag.moved = true;
-            if (!state.pinnedKey) hideTooltip();
+          if (ev.pointerType === "mouse" && typeof ev.buttons === "number" && (ev.buttons & 1) === 0) {
+            endCanvasDrag(ev, canvas);
+          } else {
+            var dx = px - drag.lastX;
+            var dy = py - drag.lastY;
+            drag.lastX = px;
+            drag.lastY = py;
+            if (!drag.moved && Math.hypot(px - drag.startX, py - drag.startY) >= DRAG_THRESHOLD_PX) {
+              drag.moved = true;
+              if (!state.pinnedKey) hideTooltip();
+            }
+            if (drag.moved) {
+              var dyaw = dx * 0.0068;
+              var dpitch = dy * 0.0062;
+              cam.yaw += dyaw;
+              cam.pitch = clamp(cam.pitch + dpitch, -PITCH_LIMIT, PITCH_LIMIT);
+              cam.velYaw = dyaw * 0.65;
+              cam.velPitch = dpitch * 0.65;
+              updateCursor(canvas, null);
+              scheduleLoop();
+            }
+            return;
           }
-          if (drag.moved) {
-            var dyaw = dx * 0.0068;
-            var dpitch = dy * 0.0062;
-            cam.yaw += dyaw;
-            cam.pitch = clamp(cam.pitch + dpitch, -PITCH_LIMIT, PITCH_LIMIT);
-            cam.velYaw = dyaw * 0.65;
-            cam.velPitch = dpitch * 0.65;
-            updateCursor(canvas, null);
-            scheduleLoop();
-          }
-          return;
         }
 
         var hit = hitTestNode(px, py);
@@ -2278,32 +2316,17 @@
         }
       });
 
-      function endDrag(ev) {
-        if (!drag) return;
-        if (ev && ev.pointerId !== undefined && ev.pointerId !== drag.pointerId) return;
-        var wasMoved = drag.moved;
-        var pid = drag.pointerId;
-        var wasCaptured = drag.captured;
-        drag = null;
-        if (wasCaptured && typeof canvas.releasePointerCapture === "function" && pid !== undefined) {
-          try {
-            canvas.releasePointerCapture(pid);
-          } catch (_err) {
-            // Ignore release errors.
-          }
-        }
-        updateCursor(canvas, hitTestNode(pointerX, pointerY));
-        if (wasMoved) {
-          suppressNextClick = true;
-          setTimeout(function () {
-            suppressNextClick = false;
-          }, 0);
-        }
-        scheduleLoop();
+      function onCanvasPointerEnd(ev) {
+        if (!state.active && !drag) return;
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+        endCanvasDrag(ev, canvas);
       }
 
-      canvas.addEventListener("pointerup", endDrag);
-      canvas.addEventListener("pointercancel", endDrag);
+      canvas.addEventListener("pointerup", onCanvasPointerEnd);
+      canvas.addEventListener("pointercancel", onCanvasPointerEnd);
+      canvas.addEventListener("lostpointercapture", function (ev) {
+        endCanvasDrag(ev, canvas);
+      });
 
       canvas.addEventListener("pointerleave", function () {
         if (drag) return;
@@ -2489,6 +2512,13 @@
       });
     }
 
+    if (!windowBlurBound && hasWin() && typeof window.addEventListener === "function") {
+      windowBlurBound = true;
+      window.addEventListener("blur", function (ev) {
+        endCanvasDrag(ev);
+      });
+    }
+
     bindResizeObserver();
   }
 
@@ -2569,7 +2599,7 @@
     warp.active = false;
     warp.outgoing = null;
     warp.pendingOpen = false;
-    drag = null;
+    endCanvasDrag();
     state.hoveredKey = null;
     if (state.pinnedKey) {
       state.pinnedKey = null;

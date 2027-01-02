@@ -111,6 +111,7 @@
   var boundElements = typeof WeakSet === "function" ? new WeakSet() : null;
   var boundElementsFallback = boundElements ? null : [];
   var windowKeyBound = false;
+  var windowBlurBound = false;
   var isInitialized = false;
   var resizeObserver = null;
   var observedStage = null;
@@ -132,7 +133,44 @@
       : null;
   }
 
+  function endPanDrag(ev, stageEl) {
+    if (!panDrag) return;
+    if (ev && ev.pointerId !== undefined && ev.pointerId !== panDrag.pointerId) return;
+    var stage = stageEl || getEl("sg-stage");
+    var wasMoved = panDrag.moved;
+    var pid = panDrag.pointerId;
+    var wasCaptured = panDrag.captured && !(ev && ev.type === "lostpointercapture");
+    panDrag = null;
+    if (stage) stage.classList.remove("is-panning");
+    if (
+      wasCaptured &&
+      stage &&
+      typeof stage.releasePointerCapture === "function" &&
+      pid !== undefined
+    ) {
+      try {
+        stage.releasePointerCapture(pid);
+      } catch (_err) {
+        // Ignore capture release errors.
+      }
+    }
+    if (wasMoved && ev && (ev.type === "pointerup" || ev.type === "pointercancel")) {
+      suppressNextNodeClick = true;
+      if (typeof setTimeout === "function") {
+        setTimeout(function () {
+          suppressNextNodeClick = false;
+        }, 0);
+      }
+    }
+  }
+
   function deactivate() {
+    state.indexReqSeq++;
+    state.reqSeq++;
+    state.loading = false;
+    var stage = getEl("sg-stage");
+    if (stage) stage.classList.remove("is-loading");
+    endPanDrag(null, stage);
     var web = getSolverWeb();
     if (web && typeof web.deactivate === "function") {
       web.deactivate();
@@ -188,6 +226,7 @@
 
     var web = getSolverWeb();
     if (nextMode === "web") {
+      endPanDrag();
       unpinTooltip();
       hideTooltip(true);
       if (web && typeof web.activate === "function") {
@@ -365,16 +404,32 @@
     return null;
   }
 
+  function isRacedLocalAttempt(local) {
+    return Boolean(local && String(local.local_status || "").trim().toLowerCase() === "raced");
+  }
+
+  function shouldPreferAuthorOverLocal(node) {
+    if (!node || typeof node !== "object") return false;
+    if (node.is_local_fleet === false) return true;
+    return isRacedLocalAttempt(getNodeLocal(node));
+  }
+
   function getNodeContribKey(node) {
     if (!node || typeof node !== "object") return "";
     if (node.contributor_key) return String(node.contributor_key);
     if (node.contrib_key) return String(node.contrib_key);
     var local = getNodeLocal(node);
+    var author = getNodeAuthor(node);
+    if (shouldPreferAuthorOverLocal(node)) {
+      if (author && author.handle) {
+        return "user:" + stripAt(author.handle).toLowerCase();
+      }
+      return "";
+    }
     if (local) {
       var solver = local.solver || local.solver_name || local.worker || local.name;
       if (solver) return "local:" + String(solver).trim().toLowerCase();
     }
-    var author = getNodeAuthor(node);
     if (author && author.handle) {
       return "user:" + stripAt(author.handle).toLowerCase();
     }
@@ -387,30 +442,48 @@
     var primary = getNodeContribKey(node);
     if (primary) tokens.push(primary.toLowerCase());
     var local = getNodeLocal(node);
-    if (local) {
-      var solver = local.solver || local.solver_name || local.worker || local.name;
-      if (solver) {
-        var sLower = String(solver).trim().toLowerCase();
-        if (tokens.indexOf(sLower) === -1) tokens.push(sLower);
-        if (tokens.indexOf("local:" + sLower) === -1) tokens.push("local:" + sLower);
+    var author = getNodeAuthor(node);
+    var preferAuthor = shouldPreferAuthorOverLocal(node);
+
+    function appendAuthorTokens() {
+      if (author && author.handle) {
+        var hLower = stripAt(author.handle).toLowerCase();
+        if (hLower) {
+          if (tokens.indexOf(hLower) === -1) tokens.push(hLower);
+          if (tokens.indexOf("@" + hLower) === -1) tokens.push("@" + hLower);
+          if (tokens.indexOf("user:" + hLower) === -1) tokens.push("user:" + hLower);
+          if (tokens.indexOf("gh:" + hLower) === -1) tokens.push("gh:" + hLower);
+        }
       }
     }
-    var author = getNodeAuthor(node);
-    if (author && author.handle) {
-      var hLower = stripAt(author.handle).toLowerCase();
-      if (hLower) {
-        if (tokens.indexOf(hLower) === -1) tokens.push(hLower);
-        if (tokens.indexOf("@" + hLower) === -1) tokens.push("@" + hLower);
-        if (tokens.indexOf("user:" + hLower) === -1) tokens.push("user:" + hLower);
+
+    function appendLocalTokens() {
+      if (local) {
+        var solver = local.solver || local.solver_name || local.worker || local.name;
+        if (solver) {
+          var sLower = String(solver).trim().toLowerCase();
+          if (tokens.indexOf(sLower) === -1) tokens.push(sLower);
+          if (tokens.indexOf("local:" + sLower) === -1) tokens.push("local:" + sLower);
+        }
       }
+    }
+
+    if (preferAuthor) {
+      appendAuthorTokens();
+    } else {
+      appendLocalTokens();
+      appendAuthorTokens();
     }
     return tokens;
   }
 
   function isLocalFleetNode(node) {
     if (!node || typeof node !== "object") return false;
-    if (node.is_local_fleet === true) return true;
-    return Boolean(getNodeLocal(node));
+    if (typeof node.is_local_fleet === "boolean") return node.is_local_fleet;
+    var local = getNodeLocal(node);
+    if (!local) return false;
+    if (isRacedLocalAttempt(local)) return false;
+    return true;
   }
 
   function isOwnAccountNode(node) {
@@ -479,6 +552,18 @@
 
   function getNodeSubtitle(node) {
     var local = getNodeLocal(node);
+    var author = getNodeAuthor(node);
+    if (shouldPreferAuthorOverLocal(node)) {
+      if (author && author.handle) {
+        return truncateText("@" + stripAt(author.handle), 22);
+      }
+      if (node.contributor_label) {
+        return truncateText(node.contributor_label, 22);
+      }
+      var stPref = resolveNodeStatus(node);
+      if (isRootNode(node)) return node.category_label ? truncateText(node.category_label, 24) : "Root problem";
+      return stPref.label;
+    }
     if (local) {
       var solver = local.solver || local.solver_name || local.worker || "";
       var hLabel = local.harness ? deps.harnessLabel(local.harness) : "";
@@ -487,7 +572,6 @@
       if (solver) return truncateText(solver, 22);
       if (compactH) return truncateText(compactH, 22);
     }
-    var author = getNodeAuthor(node);
     if (author && author.handle) {
       return truncateText("@" + stripAt(author.handle), 22);
     }
@@ -501,7 +585,9 @@
 
   function getNodeTag(node, statusInfo) {
     var local = getNodeLocal(node);
-    var pts = pickNumber(local ? local.points : undefined, node.points, node.author ? node.author.points : undefined);
+    var pts = shouldPreferAuthorOverLocal(node)
+      ? pickNumber(node.points, node.author ? node.author.points : undefined)
+      : pickNumber(local ? local.points : undefined, node.points, node.author ? node.author.points : undefined);
     if (statusInfo.isRescue) return "rescue";
     if (statusInfo.tone === "queued") return "queued";
     if (statusInfo.tone === "refuted") return "refuted";
@@ -749,9 +835,55 @@
 
     var local = getNodeLocal(node);
     var author = getNodeAuthor(node);
+    var hasAuthor = Boolean(author && author.handle);
+    var showRacedLocal = Boolean(local && (isRacedLocalAttempt(local) || node.is_local_fleet === false));
 
-    if (local) {
-      parts.push('<div class="sg-tt-section sg-tt-local">');
+    function pushAuthorSection() {
+      if (!hasAuthor) return;
+      parts.push('<div class="sg-tt-section sg-tt-author">');
+      var handle = "@" + stripAt(author.handle);
+      parts.push(
+        buildTtRow(
+          "Contributor",
+          '<span class="mono sg-tt-strong">' + e(handle) + "</span>" +
+          (author.is_own_account || node.is_own_account ? ' <span class="sg-tt-you">you</span>' : ""),
+          e
+        )
+      );
+      if (author.agent) {
+        parts.push(buildTtRow("Agent", e(String(author.agent)), e));
+      }
+      if (author.model) {
+        parts.push(buildTtRow("Model", '<span class="mono">' + e(String(author.model)) + "</span>", e));
+      }
+      if (author.polarity || node.polarity) {
+        parts.push(buildTtRow("Polarity", e(String(author.polarity || node.polarity)), e));
+      }
+      var ptsAuth = pickNumber(author.points, node.points);
+      if (ptsAuth !== null) {
+        parts.push(buildTtRow("Points", '<span class="mono sg-tt-pts">' + e(formatPoints(ptsAuth)) + "</span>", e));
+      }
+      var created = formatCompactTime(author.created_at || node.created_at);
+      if (created) {
+        parts.push(buildTtRow("Created", '<span class="mono">' + e(created) + "</span>", e));
+      }
+      parts.push("</div>");
+    }
+
+    function pushLocalSection(isRaced) {
+      if (!local) return;
+      parts.push(
+        isRaced
+          ? '<div class="sg-tt-section sg-tt-local sg-tt-raced">'
+          : '<div class="sg-tt-section sg-tt-local">'
+      );
+      if (isRaced) {
+        parts.push(
+          '<div class="sg-tt-row sg-tt-raced-head">' +
+          '<span class="sg-tt-strong">' + e("Local Attempt (Raced)") + "</span>" +
+          "</div>"
+        );
+      }
       var solverName = local.worker_label || local.solver || local.solver_name || local.worker || "local-solver";
       var harnessKey = sanitizeToken(local.harness || "", "generic-mcp");
       parts.push(buildTtRow("Solver", '<span class="mono sg-tt-strong">' + e(solverName) + "</span>", e));
@@ -809,7 +941,7 @@
         parts.push(buildTtRow("Attempts", '<span class="mono">' + e(String(attempts)) + "</span>", e));
       }
 
-      var ptsLocal = pickNumber(local.points, node.points);
+      var ptsLocal = isRaced ? pickNumber(local.points) : pickNumber(local.points, node.points);
       if (ptsLocal !== null) {
         parts.push(buildTtRow("Points", '<span class="mono sg-tt-pts">' + e(formatPoints(ptsLocal)) + "</span>", e));
       }
@@ -823,35 +955,15 @@
         );
       }
       parts.push("</div>");
-    } else if (author && author.handle) {
-      parts.push('<div class="sg-tt-section sg-tt-author">');
-      var handle = "@" + stripAt(author.handle);
-      parts.push(
-        buildTtRow(
-          "Contributor",
-          '<span class="mono sg-tt-strong">' + e(handle) + "</span>" +
-          (author.is_own_account || node.is_own_account ? ' <span class="sg-tt-you">you</span>' : ""),
-          e
-        )
-      );
-      if (author.agent) {
-        parts.push(buildTtRow("Agent", e(String(author.agent)), e));
-      }
-      if (author.model) {
-        parts.push(buildTtRow("Model", '<span class="mono">' + e(String(author.model)) + "</span>", e));
-      }
-      if (author.polarity || node.polarity) {
-        parts.push(buildTtRow("Polarity", e(String(author.polarity || node.polarity)), e));
-      }
-      var ptsAuth = pickNumber(author.points, node.points);
-      if (ptsAuth !== null) {
-        parts.push(buildTtRow("Points", '<span class="mono sg-tt-pts">' + e(formatPoints(ptsAuth)) + "</span>", e));
-      }
-      var created = formatCompactTime(author.created_at || node.created_at);
-      if (created) {
-        parts.push(buildTtRow("Created", '<span class="mono">' + e(created) + "</span>", e));
-      }
-      parts.push("</div>");
+    }
+
+    if (showRacedLocal) {
+      pushAuthorSection();
+      pushLocalSection(true);
+    } else if (local) {
+      pushLocalSection(false);
+    } else if (hasAuthor) {
+      pushAuthorSection();
     }
 
     if (node.statement) {
@@ -1110,9 +1222,9 @@
 
     return {
       nodes: pickNumber(c.nodes, c.total_nodes, nodes.length) || 0,
-      proved: pickNumber(c.proved, c.proved_count, c.solved, proved) || 0,
-      local: pickNumber(c.local, c.local_count, local) || 0,
-      rescues: pickNumber(c.rescues, c.rescue_count, rescues) || 0,
+      proved: pickNumber(c.proved, c.proved_nodes, c.proved_count, c.solved, proved) || 0,
+      local: pickNumber(c.local, c.local_nodes, c.local_count, local) || 0,
+      rescues: pickNumber(c.rescues, c.local_rescues, c.rescue_count, rescues) || 0,
       contributors: pickNumber(c.contributors, c.contributor_count, contribCount) || 0,
     };
   }
@@ -1235,8 +1347,9 @@
         if (!ck) continue;
         var local = getNodeLocal(nd);
         var author = getNodeAuthor(nd);
+        var isLocal = isLocalFleetNode(nd);
         var st = resolveNodeStatus(nd);
-        var lbl = local
+        var lbl = (isLocal && local)
           ? String(local.solver || local.solver_name || local.worker || ck)
           : (author && author.handle ? "@" + stripAt(author.handle) : ck);
         upsert({
@@ -1244,8 +1357,8 @@
           label: lbl,
           count: null,
           proved: null,
-          harness: local ? (local.harness || "") : "",
-          is_local_fleet: isLocalFleetNode(nd),
+          harness: (isLocal && local) ? (local.harness || "") : "",
+          is_local_fleet: isLocal,
           is_own_account: isOwnAccountNode(nd),
           extraTokens: getNodeContribMatchTokens(nd),
         });
@@ -1865,7 +1978,7 @@
 
   function targetMatchesControl(target) {
     if (!target) return false;
-    var selector = "button, a, input, select, textarea, label, .sg-contrib-chip, #sg-tooltip, .sg-tooltip, [data-sg-no-pan]";
+    var selector = "button, a, input, select, textarea, label, .sg-contrib-chip, #sg-tooltip, .sg-tooltip, #sg-web-layer, #sg-web-canvas, #sg-web-tooltip, #sg-web-filter, #sg-view-hud, [data-sg-no-pan]";
     if (typeof target.closest === "function") {
       return Boolean(target.closest(selector));
     }
@@ -1914,13 +2027,14 @@
         populateCategorySelect();
         var web = getSolverWeb();
         var stayInWeb = Boolean(web && state.viewMode === "web");
-        var tabActive = typeof deps.getActiveTab === "function" && deps.getActiveTab() === "solver-graph";
-        var shouldAutoLoadSimple = Boolean(autoSelect || (state.viewMode === "simple" && tabActive));
+        var hasGetActiveTab = typeof deps.getActiveTab === "function";
+        var tabActive = hasGetActiveTab ? deps.getActiveTab() === "solver-graph" : autoSelect;
+        var shouldAutoLoadSimple = Boolean(tabActive && (autoSelect || state.viewMode === "simple"));
         var filtered = populateProblemSelect({ selectFirst: shouldAutoLoadSimple && !stayInWeb && !state.currentRootId });
 
         if (stayInWeb) {
           applyViewModeDom();
-          if ((autoSelect || tabActive) && typeof web.activate === "function") {
+          if (tabActive && typeof web.activate === "function") {
             web.activate();
           }
           if (!filtered.length && !state.currentRootId) {
@@ -2293,6 +2407,7 @@
     var stage = getEl("sg-stage");
     if (stage && markBound(stage)) {
       stage.addEventListener("pointerdown", function (ev) {
+        if (state.viewMode === "web") return;
         if (ev.button !== undefined && ev.button !== 0) return;
         if (targetMatchesControl(ev.target)) return;
         panDrag = {
@@ -2307,7 +2422,15 @@
       });
 
       stage.addEventListener("pointermove", function (ev) {
+        if (state.viewMode === "web") {
+          if (panDrag) endPanDrag(ev, stage);
+          return;
+        }
         if (!panDrag || (ev.pointerId !== undefined && ev.pointerId !== panDrag.pointerId)) return;
+        if (ev.pointerType === "mouse" && typeof ev.buttons === "number" && (ev.buttons & 1) === 0) {
+          endPanDrag(ev, stage);
+          return;
+        }
         var dx = ev.clientX - panDrag.startX;
         var dy = ev.clientY - panDrag.startY;
         if (!panDrag.moved && Math.hypot(dx, dy) > PAN_DRAG_THRESHOLD) {
@@ -2330,35 +2453,16 @@
         }
       });
 
-      function endPan(ev) {
-        if (!panDrag) return;
-        if (ev && ev.pointerId !== undefined && ev.pointerId !== panDrag.pointerId) return;
-        var wasMoved = panDrag.moved;
-        var pid = panDrag.pointerId;
-        var wasCaptured = panDrag.captured;
-        panDrag = null;
-        stage.classList.remove("is-panning");
-        if (wasCaptured && typeof stage.releasePointerCapture === "function" && pid !== undefined) {
-          try {
-            stage.releasePointerCapture(pid);
-          } catch (_err) {
-            // Ignore capture release errors.
-          }
-        }
-        if (wasMoved) {
-          suppressNextNodeClick = true;
-          if (typeof setTimeout === "function") {
-            setTimeout(function () {
-              suppressNextNodeClick = false;
-            }, 0);
-          }
-        }
+      function onStagePanEnd(ev) {
+        endPanDrag(ev, stage);
       }
 
-      stage.addEventListener("pointerup", endPan);
-      stage.addEventListener("pointercancel", endPan);
+      stage.addEventListener("pointerup", onStagePanEnd);
+      stage.addEventListener("pointercancel", onStagePanEnd);
+      stage.addEventListener("lostpointercapture", onStagePanEnd);
 
       stage.addEventListener("click", function (ev) {
+        if (state.viewMode === "web") return;
         if (suppressNextNodeClick) {
           suppressNextNodeClick = false;
           return;
@@ -2371,6 +2475,7 @@
       stage.addEventListener(
         "wheel",
         function (ev) {
+          if (state.viewMode === "web") return;
           var tip = getEl("sg-tooltip");
           if (tip && typeof tip.contains === "function" && tip.contains(ev.target)) return;
           if (typeof ev.preventDefault === "function") ev.preventDefault();
@@ -2416,6 +2521,13 @@
         if (typeof deps.getActiveTab === "function" && deps.getActiveTab() !== "solver-graph") return;
         if (hasDoc() && typeof document.querySelector === "function" && document.querySelector(".modal-backdrop:not(.hidden)")) return;
         unpinTooltip();
+      });
+    }
+
+    if (!windowBlurBound && hasWin() && typeof window.addEventListener === "function") {
+      windowBlurBound = true;
+      window.addEventListener("blur", function (ev) {
+        endPanDrag(ev);
       });
     }
 

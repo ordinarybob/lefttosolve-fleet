@@ -218,7 +218,6 @@ _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
         "/api/wizard/provision",
         "/api/wizard/provision/cancel",
         "/api/dev/client-error",
-        "/api/shutdown",
     }
 )
 _WSL_WINDOWS_BROWSERS: tuple[Path, ...] = (
@@ -1913,7 +1912,12 @@ def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     )
 
 
-def _stop_all_fleet_processes(service: Any, *, timeout_sec: float = 10.0) -> dict[str, Any]:
+def _stop_all_fleet_processes(
+    service: Any,
+    *,
+    timeout_sec: float = 10.0,
+    expected_workspace: str | None = None,
+) -> dict[str, Any]:
     """Stop all managed daemons, CLI overseers, and CLI pool workers cleanly."""
     errors: list[str] = []
     handled_overseers = False
@@ -1926,6 +1930,8 @@ def _stop_all_fleet_processes(service: Any, *, timeout_sec: float = 10.0) -> dic
             kwargs["include_overseers"] = True
         if _fn_accepts_kwarg(stop_fn, "include_pools"):
             kwargs["include_pools"] = True
+        if expected_workspace and _fn_accepts_kwarg(stop_fn, "expected_workspace"):
+            kwargs["expected_workspace"] = expected_workspace
         try:
             res = stop_fn(**kwargs)
             if isinstance(res, dict):
@@ -1942,6 +1948,8 @@ def _stop_all_fleet_processes(service: Any, *, timeout_sec: float = 10.0) -> dic
                     ).strip()
                     if err:
                         errors.append(sanitize_error_for_client(err, max_len=240))
+        except ConflictError:
+            raise
         except Exception as exc:
             errors.append(
                 sanitize_error_for_client(exc, max_len=240)
@@ -1952,7 +1960,10 @@ def _stop_all_fleet_processes(service: Any, *, timeout_sec: float = 10.0) -> dic
         p_fn = getattr(service, "stop_pool", None)
         if callable(p_fn):
             try:
-                p_res = p_fn(pool_name="", timeout_sec=timeout_sec)
+                p_kwargs: dict[str, Any] = {"pool_name": "", "timeout_sec": timeout_sec}
+                if expected_workspace and _fn_accepts_kwarg(p_fn, "expected_workspace"):
+                    p_kwargs["expected_workspace"] = expected_workspace
+                p_res = p_fn(**p_kwargs)
                 if isinstance(p_res, dict):
                     res_out["pools"] = p_res
                     if p_res.get("ok") is False:
@@ -1962,6 +1973,8 @@ def _stop_all_fleet_processes(service: Any, *, timeout_sec: float = 10.0) -> dic
                             or "One or more CLI pool workers failed to stop."
                         ).strip()
                         errors.append(sanitize_error_for_client(p_err, max_len=240))
+            except ConflictError:
+                raise
             except Exception as exc:
                 errors.append(
                     sanitize_error_for_client(exc, max_len=240)
@@ -1972,7 +1985,10 @@ def _stop_all_fleet_processes(service: Any, *, timeout_sec: float = 10.0) -> dic
         o_fn = getattr(service, "stop_overseers", None)
         if callable(o_fn):
             try:
-                o_res = o_fn(harness="", timeout_sec=timeout_sec)
+                o_kwargs: dict[str, Any] = {"harness": "", "timeout_sec": timeout_sec}
+                if expected_workspace and _fn_accepts_kwarg(o_fn, "expected_workspace"):
+                    o_kwargs["expected_workspace"] = expected_workspace
+                o_res = o_fn(**o_kwargs)
                 if isinstance(o_res, dict):
                     res_out["overseers"] = o_res
                     if o_res.get("ok") is False:
@@ -1982,6 +1998,8 @@ def _stop_all_fleet_processes(service: Any, *, timeout_sec: float = 10.0) -> dic
                             or "One or more CLI overseers failed to stop."
                         ).strip()
                         errors.append(sanitize_error_for_client(o_err, max_len=240))
+            except ConflictError:
+                raise
             except Exception as exc:
                 errors.append(
                     sanitize_error_for_client(exc, max_len=240)
@@ -2574,60 +2592,81 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, ov)
                 return
             if path == "/api/harnesses":
-                self._send_json(HTTPStatus.OK, svc.get_harnesses())
+                ws_hdr = self._decode_workspace_header()
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "get_harnesses", ws_hdr))
                 return
             if path == "/api/harnesses/models":
+                ws_hdr = self._decode_workspace_header()
                 refresh = _qs_bool(qs, "refresh", default=False)
-                self._send_json(HTTPStatus.OK, svc.get_harness_models(refresh=refresh))
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "get_harness_models", ws_hdr, refresh=refresh))
                 return
             if path == "/api/backend/health":
+                ws_hdr = self._decode_workspace_header()
                 force = _qs_bool(qs, "force", default=False)
-                self._send_json(HTTPStatus.OK, svc.get_backend_health(force=force))
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "get_backend_health", ws_hdr, force=force))
                 return
             if path == "/api/pools/status":
+                ws_hdr = self._decode_workspace_header()
                 pool_q = (qs.get("pool") or [""])[0].strip()
-                res = svc.get_pools_status(pool_name=pool_q) if pool_q else svc.get_pools_status()
+                res = (
+                    _ws_call(svc, "get_pools_status", ws_hdr, pool_name=pool_q)
+                    if pool_q
+                    else _ws_call(svc, "get_pools_status", ws_hdr)
+                )
                 self._send_json(HTTPStatus.OK, res)
                 return
             if path == "/api/doctor":
+                ws_hdr = self._decode_workspace_header()
                 elan_q = (qs.get("elan_home") or [""])[0].strip()
-                self._send_json(HTTPStatus.OK, svc.get_doctor(elan_home=elan_q))
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "get_doctor", ws_hdr, elan_home=elan_q))
                 return
             if path == "/api/prompts":
+                ws_hdr = self._decode_workspace_header()
                 # Strictly read-only (regeneration lives exclusively on POST /api/prompts/regenerate)
-                self._send_json(HTTPStatus.OK, svc.get_prompts(regenerate=False))
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "get_prompts", ws_hdr, regenerate=False))
                 return
             if path == "/api/settings":
-                self._send_json(HTTPStatus.OK, svc.get_settings())
+                ws_hdr = self._decode_workspace_header()
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "get_settings", ws_hdr))
                 return
             if path == "/api/wizard/provision":
+                ws_hdr = self._decode_workspace_header()
                 since = _qs_int(qs, "since", default=0)
-                self._send_json(HTTPStatus.OK, svc.get_provision_job(since=since))
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "get_provision_job", ws_hdr, since=since))
                 return
             if path == "/api/daemons/log":
+                ws_hdr = self._decode_workspace_header()
                 dname = (qs.get("name") or [""])[0]
                 max_l = _qs_int(qs, "lines", default=120)
-                self._send_json(HTTPStatus.OK, svc.get_daemon_log(dname, max_lines=max_l))
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "get_daemon_log", ws_hdr, dname, max_lines=max_l))
                 return
             if path == "/api/feeds/transcript":
+                ws_hdr = self._decode_workspace_header()
                 fid = (qs.get("id") or [""])[0].strip()
                 tail_kb = _qs_int(qs, "tail_kb", default=128)
                 max_e = _qs_int(qs, "max_entries", default=80)
                 self._send_json(
                     HTTPStatus.OK,
-                    svc.get_feed_transcript(fid, tail_kb=tail_kb, max_entries=max_e),
+                    _ws_call(svc, "get_feed_transcript", ws_hdr, fid, tail_kb=tail_kb, max_entries=max_e),
                 )
                 return
             if path == "/api/overseer/inbox":
+                ws_hdr = self._decode_workspace_header()
                 w = (qs.get("worker") or [""])[0]
                 unread = (qs.get("unread") or ["0"])[0].lower() in ("1", "true", "yes")
-                self._send_json(HTTPStatus.OK, svc.get_worker_inbox(w, unread_only=unread))
+                self._send_json(HTTPStatus.OK, _ws_call(svc, "get_worker_inbox", ws_hdr, w, unread_only=unread))
                 return
             if path == "/api/dev/health":
                 from .dev_telemetry import collect_dev_health
 
+                ws_hdr = self._decode_workspace_header()
                 hours = max(1, min(168, _qs_int(qs, "hours", default=6)))
-                cfg = FleetConfig.load(explicit_path=svc.config_path, allow_corrupt=True)
+                svc_lock = getattr(svc, "_lock", None)
+                lock_ctx = svc_lock if svc_lock is not None else contextlib.nullcontext()
+                with lock_ctx:
+                    if ws_hdr:
+                        svc.assert_workspace(ws_hdr)
+                    cfg = FleetConfig.load(explicit_path=svc.config_path, allow_corrupt=True)
                 self._send_json(HTTPStatus.OK, collect_dev_health(cfg, live_check=True, lookback_hours=float(hours)))
                 return
             if path == "/api/cargo/scan":
@@ -2875,7 +2914,20 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/shutdown":
-            fleet_stop = _stop_all_fleet_processes(self.server.service, timeout_sec=10.0)
+            try:
+                ws_hdr = self._decode_workspace_header()
+                if ws_hdr:
+                    self.server.service.assert_workspace(ws_hdr)
+                stop_kwargs: dict[str, Any] = {"timeout_sec": 10.0}
+                if ws_hdr and _fn_accepts_kwarg(_stop_all_fleet_processes, "expected_workspace"):
+                    stop_kwargs["expected_workspace"] = ws_hdr
+                fleet_stop = _stop_all_fleet_processes(self.server.service, **stop_kwargs)
+            except ConflictError as exc:
+                self._send_conflict(exc)
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": sanitize_error_for_client(exc)})
+                return
             if not fleet_stop.get("ok", True):
                 err_msg = str(
                     fleet_stop.get("error")
@@ -3332,10 +3384,17 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
             if path == "/api/wizard/provision":
+                prov_ws_hdr = self._decode_workspace_header()
+                if prov_ws_hdr:
+                    svc.assert_workspace(prov_ws_hdr)
                 if "skip_clone" in body and body["skip_clone"] is not None:
                     _req_bool(body, "skip_clone")
                 if "skip_cache" in body and body["skip_cache"] is not None:
                     _req_bool(body, "skip_cache")
+                if "force_overwrite_corrupt" in body and body["force_overwrite_corrupt"] is not None:
+                    _req_bool(body, "force_overwrite_corrupt")
+                if "replace_corrupt_config" in body and body["replace_corrupt_config"] is not None:
+                    _req_bool(body, "replace_corrupt_config")
                 if "pools" in body and body["pools"] is not None and not isinstance(body["pools"], list):
                     raise ValueError("Field 'pools' must be a list of pool objects.")
                 if "backend" in body and body["backend"] is not None and not isinstance(body["backend"], dict):
@@ -3350,10 +3409,7 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                         _req_int(body, "submitters", default=1, min_val=1, max_val=MAX_SUBMITTERS)
                 if "register_harnesses" in body and body["register_harnesses"] is not None:
                     _req_str_list(body, "register_harnesses")
-                prov_ws_hdr = self._decode_workspace_header()
-                raw_target_ws = body.get("workspace_dir")
-                has_explicit_ws = isinstance(raw_target_ws, str) and bool(raw_target_ws.strip())
-                if prov_ws_hdr and not has_explicit_ws:
+                if prov_ws_hdr:
                     res = _ws_call(svc, "start_provision_job", prov_ws_hdr, body)
                 else:
                     res = svc.start_provision_job(body)

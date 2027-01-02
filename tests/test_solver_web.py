@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from lts_fleet import solver_graph, solver_web
+from lts_fleet import rescue, solver_graph, solver_web
 from lts_fleet.config import FleetConfig
 from lts_fleet.gui_server import create_gui_server
 from lts_fleet.service import FleetService
@@ -116,6 +116,7 @@ def _worked_entry(
     root_id: str,
     *,
     category: str = "other",
+    root_solved: bool | None = None,
     local_proofs: int = 0,
     local_reductions: int = 0,
     local_queued: int = 0,
@@ -130,9 +131,11 @@ def _worked_entry(
         if local_total is not None
         else (local_proofs + local_reductions + local_queued + local_rescues)
     )
+    resolved_root_solved = (local_proofs > 0) if root_solved is None else bool(root_solved)
     return {
         "root_id": root_id,
         "category": category,
+        "root_solved": resolved_root_solved,
         "local_proofs": local_proofs,
         "local_reductions": local_reductions,
         "local_queued": local_queued,
@@ -366,6 +369,7 @@ class TestSolverWeb(unittest.TestCase):
             _worked_entry(
                 "oeis-a1",
                 category="oeis",
+                root_solved=True,
                 local_proofs=2,
                 harnesses=["codex", "claude-code"],
                 workers=["a", "z"],
@@ -374,6 +378,7 @@ class TestSolverWeb(unittest.TestCase):
             _worked_entry(
                 "mo-47942",
                 category="mo",
+                root_solved=False,
                 local_reductions=1,
                 harnesses=["antigravity"],
                 workers=["a"],
@@ -382,6 +387,7 @@ class TestSolverWeb(unittest.TestCase):
             _worked_entry(
                 "cs-sat-1",
                 category="cs",
+                root_solved=False,
                 local_queued=1,
                 harnesses=["codex"],
                 last_ts_epoch=300.0,
@@ -389,6 +395,7 @@ class TestSolverWeb(unittest.TestCase):
             _worked_entry(
                 "opg-1",
                 category="opg",
+                root_solved=False,
                 local_rescues=1,
                 harnesses=["codex"],
                 last_ts_epoch=200.0,
@@ -397,6 +404,7 @@ class TestSolverWeb(unittest.TestCase):
             _worked_entry(
                 "comm-cached-1",
                 category="community",
+                root_solved=True,
                 local_proofs=1,
                 harnesses=["claude-code"],
                 last_ts_epoch=100.0,
@@ -504,18 +512,21 @@ class TestSolverWeb(unittest.TestCase):
             _worked_entry(
                 "oeis-a1",  # in catalog with fields ["Number Theory", "Combinatorics"]
                 category="oeis",
+                root_solved=True,
                 local_proofs=1,
                 harnesses=["codex"],
             ),
             _worked_entry(
                 "oeis-uncat-999",  # uncataloged and absent from meta caches -> "Unclassified"
                 category="oeis",
+                root_solved=False,
                 local_reductions=1,
                 harnesses=["claude-code"],
             ),
             _worked_entry(
                 "oeis-meta-only",  # uncataloged but hydrated via solver_graph_cache/*.json -> "Number Theory"
                 category="oeis",
+                root_solved=False,
                 local_queued=1,
                 harnesses=["antigravity"],
             ),
@@ -598,6 +609,7 @@ class TestSolverWeb(unittest.TestCase):
                 _worked_entry(
                     f"oeis-w-{i:03d}",
                     category="oeis",
+                    root_solved=(i % 3 == 0),
                     local_proofs=1 if i % 3 == 0 else 0,
                     local_reductions=1 if i % 3 == 1 else 0,
                     local_queued=1 if i % 3 == 2 else 0,
@@ -722,10 +734,10 @@ class TestSolverWeb(unittest.TestCase):
         )
         worked = [
             # Only -c2 worked: must claim oeis-a10 slot (no duplicate catalog row) and inherit metadata
-            _worked_entry("oeis-a10-c2", category="other", local_proofs=1, harnesses=["codex"], last_ts_epoch=200.0),
+            _worked_entry("oeis-a10-c2", category="other", root_solved=True, local_proofs=1, harnesses=["codex"], last_ts_epoch=200.0),
             # Both base and -c2 worked: base claims slot, -c2 stays as extra_worked inheriting metadata
-            _worked_entry("oeis-a20", category="oeis", local_reductions=1, harnesses=["codex"], last_ts_epoch=300.0),
-            _worked_entry("oeis-a20-c2", category="other", local_proofs=1, harnesses=["claude-code"], last_ts_epoch=400.0),
+            _worked_entry("oeis-a20", category="oeis", root_solved=False, local_reductions=1, harnesses=["codex"], last_ts_epoch=300.0),
+            _worked_entry("oeis-a20-c2", category="other", root_solved=True, local_proofs=1, harnesses=["claude-code"], last_ts_epoch=400.0),
         ]
 
         with mock.patch.object(solver_graph, "build_worked_problem_index", return_value=_fake_index(worked)):
@@ -757,6 +769,7 @@ class TestSolverWeb(unittest.TestCase):
             _worked_entry(
                 "erdos-77",
                 category="erdos",
+                root_solved=True,
                 local_proofs=1,
                 harnesses=["codex"],
                 last_ts_epoch=1234.0,
@@ -848,7 +861,7 @@ class TestSolverWeb(unittest.TestCase):
             solver_graph,
             "build_worked_problem_index",
             return_value=_fake_index(
-                [_worked_entry("oeis-a1", category="oeis", local_proofs=1, harnesses=["codex"])]
+                [_worked_entry("oeis-a1", category="oeis", root_solved=True, local_proofs=1, harnesses=["codex"])]
             ),
         ):
             svc_res = svc.get_solver_graph_web()
@@ -887,7 +900,7 @@ class TestSolverWeb(unittest.TestCase):
             solver_graph,
             "build_worked_problem_index",
             return_value=_fake_index(
-                [_worked_entry("oeis-a1", category="oeis", local_proofs=1, harnesses=["codex"])]
+                [_worked_entry("oeis-a1", category="oeis", root_solved=True, local_proofs=1, harnesses=["codex"])]
             ),
         ):
             # Layer 1 200 OK
@@ -938,6 +951,159 @@ class TestSolverWeb(unittest.TestCase):
         )
         self.assertEqual(st, 400)
         self.assertFalse(json.loads(raw).get("ok"))
+
+    def test_root_solved_and_local_status_semantics_end_to_end(self) -> None:
+        # 1. P in handoff/done (t=100) + queue.tsv (t=200) without newer site.tsv -> queued
+        cfg_queued = _make_cfg(self.root / "case_queued", with_data_dirs=False)
+        t_done = 1700000100
+        t_queue = 1700000200
+        p_queued = "oeis-a9001"
+        (cfg_queued.paths.handoff_done / f"{t_done}_1_abc_solver-a_{p_queued}.json").write_text(
+            json.dumps({"problem": p_queued, "solver": "solver-a", "worker": "a", "ts_epoch": t_done}),
+            encoding="utf-8",
+        )
+        q_batch = cfg_queued.paths.submitter_oma("submitter") / ".oma" / "batch"
+        q_batch.mkdir(parents=True, exist_ok=True)
+        (q_batch / "queue.tsv").write_text(
+            f"{t_queue}\tproofs/{p_queued}.lean\t{'a' * 40}\t{p_queued}\tnone\n",
+            encoding="utf-8",
+        )
+
+        idx_q = solver_graph.build_worked_problem_index(cfg_queued)
+        by_root_q = {p["root_id"]: p for p in idx_q["problems"]}
+        cats_q = {c["key"]: c for c in idx_q["categories"]}
+        pq = by_root_q[p_queued]
+        self.assertFalse(pq["root_solved"])
+        self.assertEqual(pq["local_proofs"], 0)
+        self.assertEqual(pq["local_queued"], 1)
+        self.assertEqual(cats_q["oeis"]["solved_count"], 0)
+        self.assertEqual(
+            solver_web._local_status(
+                pq["local_proofs"],
+                pq["local_reductions"],
+                pq["local_queued"],
+                pq["local_rescues"],
+                root_solved=pq["root_solved"],
+            ),
+            "queued",
+        )
+        view_q_l1 = solver_web.build_web_view(cfg_queued)
+        view_q_l3 = solver_web.build_web_view(cfg_queued, category="oeis", field="Unclassified")
+        self.assertEqual(view_q_l1["nodes"][0]["proved"], 0)
+        self.assertEqual(view_q_l1["nodes"][0]["queued"], 1)
+        self.assertEqual(view_q_l3["nodes"][0]["local_status"], "queued")
+
+        # 2a. P.R1.H1 leaf proved in site.tsv + P in claims/rescue/ -> root_solved=False, solved_count=0, status="rescue"
+        cfg_leaf_rescue = _make_cfg(self.root / "case_leaf_rescue", with_data_dirs=False)
+        p_leaf_root = "oeis-a9002"
+        leaf_id = f"{p_leaf_root}.R1.H1"
+        r_batch = cfg_leaf_rescue.paths.submitter_oma("submitter") / ".oma" / "batch"
+        r_batch.mkdir(parents=True, exist_ok=True)
+        (r_batch / "site.tsv").write_text(
+            f"1700000300\tproofs/{leaf_id}.lean\t{'b' * 40}\treceipt r1\n",
+            encoding="utf-8",
+        )
+        draft = self.root / "case_leaf_rescue_draft.lean"
+        draft.write_text(
+            "import Mathlib\n"
+            "lemma h1 : True := trivial\n"
+            "lemma h2 : True := trivial\n"
+            "theorem goal : True := by sorry\n",
+            encoding="utf-8",
+        )
+        r_created = rescue.create_rescue_bundle(
+            cfg_leaf_rescue,
+            "a",
+            p_leaf_root,
+            draft,
+            reason="Root still needs rescue after leaf proof",
+        )
+        self.assertTrue(r_created.get("ok"), r_created)
+
+        idx_lr = solver_graph.build_worked_problem_index(cfg_leaf_rescue)
+        by_root_lr = {p["root_id"]: p for p in idx_lr["problems"]}
+        cats_lr = {c["key"]: c for c in idx_lr["categories"]}
+        plr = by_root_lr[p_leaf_root]
+        self.assertFalse(plr["root_solved"])
+        self.assertEqual(plr["local_proofs"], 1)
+        self.assertEqual(plr["local_rescues"], 1)
+        self.assertEqual(cats_lr["oeis"]["solved_count"], 0)
+        lstatus_lr = solver_web._local_status(
+            plr["local_proofs"],
+            plr["local_reductions"],
+            plr["local_queued"],
+            plr["local_rescues"],
+            root_solved=plr["root_solved"],
+        )
+        self.assertNotEqual(lstatus_lr, "proved")
+        self.assertEqual(lstatus_lr, "rescue")
+        view_lr_l1 = solver_web.build_web_view(cfg_leaf_rescue)
+        view_lr_l3 = solver_web.build_web_view(cfg_leaf_rescue, category="oeis", field="Unclassified")
+        self.assertEqual(view_lr_l1["nodes"][0]["proved"], 0)
+        self.assertEqual(view_lr_l1["nodes"][0]["rescue"], 1)
+        self.assertEqual(view_lr_l3["nodes"][0]["local_status"], "rescue")
+
+        # 2b. P.R1.H1 leaf proved in site.tsv WITHOUT rescue -> root_solved=False, solved_count=0, status="reduced"
+        cfg_leaf_only = _make_cfg(self.root / "case_leaf_only", with_data_dirs=False)
+        lo_batch = cfg_leaf_only.paths.submitter_oma("submitter") / ".oma" / "batch"
+        lo_batch.mkdir(parents=True, exist_ok=True)
+        (lo_batch / "site.tsv").write_text(
+            f"1700000300\tproofs/{leaf_id}.lean\t{'b' * 40}\treceipt r1\n",
+            encoding="utf-8",
+        )
+        idx_lo = solver_graph.build_worked_problem_index(cfg_leaf_only)
+        by_root_lo = {p["root_id"]: p for p in idx_lo["problems"]}
+        cats_lo = {c["key"]: c for c in idx_lo["categories"]}
+        plo = by_root_lo[p_leaf_root]
+        self.assertFalse(plo["root_solved"])
+        self.assertEqual(plo["local_proofs"], 1)
+        self.assertEqual(plo["local_rescues"], 0)
+        self.assertEqual(cats_lo["oeis"]["solved_count"], 0)
+        lstatus_lo = solver_web._local_status(
+            plo["local_proofs"],
+            plo["local_reductions"],
+            plo["local_queued"],
+            plo["local_rescues"],
+            root_solved=plo["root_solved"],
+        )
+        self.assertNotEqual(lstatus_lo, "proved")
+        self.assertEqual(lstatus_lo, "reduced")
+        view_lo_l1 = solver_web.build_web_view(cfg_leaf_only)
+        view_lo_l3 = solver_web.build_web_view(cfg_leaf_only, category="oeis", field="Unclassified")
+        self.assertEqual(view_lo_l1["nodes"][0]["proved"], 0)
+        self.assertEqual(view_lo_l1["nodes"][0]["reduced"], 1)
+        self.assertEqual(view_lo_l3["nodes"][0]["local_status"], "reduced")
+
+        # 3. P itself in site.tsv -> root_solved=True, solved_count=1, status="proved"
+        cfg_proved = _make_cfg(self.root / "case_root_proved", with_data_dirs=False)
+        p_proved = "oeis-a9003"
+        p_batch = cfg_proved.paths.submitter_oma("submitter") / ".oma" / "batch"
+        p_batch.mkdir(parents=True, exist_ok=True)
+        (p_batch / "site.tsv").write_text(
+            f"1700000400\tproofs/{p_proved}.lean\t{'c' * 40}\treceipt r2\n",
+            encoding="utf-8",
+        )
+        idx_p = solver_graph.build_worked_problem_index(cfg_proved)
+        by_root_p = {p["root_id"]: p for p in idx_p["problems"]}
+        cats_p = {c["key"]: c for c in idx_p["categories"]}
+        pp = by_root_p[p_proved]
+        self.assertTrue(pp["root_solved"])
+        self.assertEqual(pp["local_proofs"], 1)
+        self.assertEqual(cats_p["oeis"]["solved_count"], 1)
+        self.assertEqual(
+            solver_web._local_status(
+                pp["local_proofs"],
+                pp["local_reductions"],
+                pp["local_queued"],
+                pp["local_rescues"],
+                root_solved=pp["root_solved"],
+            ),
+            "proved",
+        )
+        view_p_l1 = solver_web.build_web_view(cfg_proved)
+        view_p_l3 = solver_web.build_web_view(cfg_proved, category="oeis", field="Unclassified")
+        self.assertEqual(view_p_l1["nodes"][0]["proved"], 1)
+        self.assertEqual(view_p_l3["nodes"][0]["local_status"], "proved")
 
 
 if __name__ == "__main__":

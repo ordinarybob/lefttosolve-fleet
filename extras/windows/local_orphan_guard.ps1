@@ -43,12 +43,15 @@ if (-not $WorkspaceRoot -or $WorkspaceRoot -match '^[A-Za-z]:$') {
   exit 2
 }
 
-# Canonical path helper using GetLongPathNameW / GetFinalPathNameByHandleW to resolve 8.3 names, \\?\, and junctions
+# Native Win32 helpers: canonical path resolution (GetLongPathNameW / GetFinalPathNameByHandleW)
+# and creation-time-verified process-tree walk + in-handle termination (CreateToolhelp32Snapshot /
+# GetProcessTimes / TerminateProcess).
 $script:NativePathHelperReady = $false
 try {
   if (-not ('LtsGuardNativePath' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -60,6 +63,62 @@ public static class LtsGuardNativePath {
     private const uint FILE_SHARE_READ = 1;
     private const uint FILE_SHARE_WRITE = 2;
     private const uint FILE_SHARE_DELETE = 4;
+
+    private const uint PROCESS_TERMINATE = 0x0001;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const uint TH32CS_SNAPPROCESS = 0x00000002;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+    private static int _cachedSelfParentPid = -1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct PROCESSENTRY32W {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public UIntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    public struct ProcessSnapshotEntry {
+        public int ProcessId;
+        public int ParentProcessId;
+        public long CreationFileTime;
+
+        public ProcessSnapshotEntry(int processId, int parentProcessId, long creationFileTime) {
+            ProcessId = processId;
+            ParentProcessId = parentProcessId;
+            CreationFileTime = creationFileTime;
+        }
+    }
+
+    public struct ProcessTarget {
+        public int ProcessId;
+        public long CreationFileTime;
+
+        public ProcessTarget(int processId, long creationFileTime) {
+            ProcessId = processId;
+            CreationFileTime = creationFileTime;
+        }
+    }
+
+    public struct TerminateTreeResult {
+        public int TargetCount;
+        public int TerminatedCount;
+        public int SkippedOrFailedCount;
+        public bool RootTerminated;
+    }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
@@ -76,6 +135,43 @@ public static class LtsGuardNativePath {
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(
+        IntPtr hProcess,
+        out FILETIME lpCreationTime,
+        out FILETIME lpExitTime,
+        out FILETIME lpKernelTime,
+        out FILETIME lpUserTime);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentProcessId();
 
     public static string StripExtendedPrefix(string path) {
         if (string.IsNullOrEmpty(path)) return "";
@@ -129,12 +225,344 @@ public static class LtsGuardNativePath {
         } catch { }
         return StripExtendedPrefix(p);
     }
+
+    private static bool TryGetCreationFileTimeFromHandle(IntPtr hProc, out long creationFileTime) {
+        creationFileTime = 0;
+        if (hProc == IntPtr.Zero || hProc == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        FILETIME ct, et, kt, ut;
+        if (!GetProcessTimes(hProc, out ct, out et, out kt, out ut)) {
+            return false;
+        }
+        ulong raw = (((ulong)ct.dwHighDateTime) << 32) | (ulong)ct.dwLowDateTime;
+        if (raw == 0 || raw > (ulong)long.MaxValue) {
+            return false;
+        }
+        creationFileTime = (long)raw;
+        return true;
+    }
+
+    public static long GetProcessCreationFileTime(int pid) {
+        if (pid <= 4) {
+            return 0;
+        }
+        IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
+        if (hProc == IntPtr.Zero) {
+            return 0;
+        }
+        try {
+            long ft;
+            return TryGetCreationFileTimeFromHandle(hProc, out ft) ? ft : 0;
+        } finally {
+            CloseHandle(hProc);
+        }
+    }
+
+    public static int GetOwnParentProcessId() {
+        int cached = _cachedSelfParentPid;
+        if (cached > 0) {
+            return cached;
+        }
+        int currentPid = (int)GetCurrentProcessId();
+        int found = 0;
+        IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != IntPtr.Zero && snap != INVALID_HANDLE_VALUE) {
+            try {
+                PROCESSENTRY32W pe = new PROCESSENTRY32W();
+                pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                if (Process32FirstW(snap, ref pe)) {
+                    do {
+                        if (pe.th32ProcessID == (uint)currentPid && pe.th32ParentProcessID <= (uint)int.MaxValue) {
+                            found = (int)pe.th32ParentProcessID;
+                            break;
+                        }
+                    } while (Process32NextW(snap, ref pe));
+                }
+            } finally {
+                CloseHandle(snap);
+            }
+        }
+        if (found > 0) {
+            _cachedSelfParentPid = found;
+        }
+        return found;
+    }
+
+    private static ProcessTarget[] BuildVerifiedTerminationOrderCore(
+        int rootPid,
+        long expectedRootCreationFileTime,
+        Dictionary<int, List<int>> childrenByPpid,
+        Func<int, long> creationTimeLookup,
+        HashSet<int> protectedSet)
+    {
+        if (rootPid <= 4 || expectedRootCreationFileTime <= 0 || protectedSet.Contains(rootPid)) {
+            return new ProcessTarget[0];
+        }
+        List<ProcessTarget> bfsOrder = new List<ProcessTarget>();
+        HashSet<int> visited = new HashSet<int>();
+        Queue<ProcessTarget> queue = new Queue<ProcessTarget>();
+
+        ProcessTarget rootTarget = new ProcessTarget(rootPid, expectedRootCreationFileTime);
+        visited.Add(rootPid);
+        bfsOrder.Add(rootTarget);
+        queue.Enqueue(rootTarget);
+
+        while (queue.Count > 0) {
+            ProcessTarget parent = queue.Dequeue();
+            List<int> children;
+            if (!childrenByPpid.TryGetValue(parent.ProcessId, out children)) {
+                continue;
+            }
+            for (int i = 0; i < children.Count; i++) {
+                int childPid = children[i];
+                if (childPid <= 4 || protectedSet.Contains(childPid) || visited.Contains(childPid)) {
+                    continue;
+                }
+                long childFt = creationTimeLookup(childPid);
+                if (childFt <= 0) {
+                    continue;
+                }
+                // Enforce child.CreationTime >= parent.CreationTime on every edge to defeat PID reuse
+                if (childFt < parent.CreationFileTime) {
+                    continue;
+                }
+                ProcessTarget childTarget = new ProcessTarget(childPid, childFt);
+                visited.Add(childPid);
+                bfsOrder.Add(childTarget);
+                queue.Enqueue(childTarget);
+            }
+        }
+
+        // Reverse BFS order so deepest descendants are terminated first and rootPid is last
+        bfsOrder.Reverse();
+        return bfsOrder.ToArray();
+    }
+
+    public static ProcessTarget[] BuildVerifiedTerminationOrder(
+        int rootPid,
+        long expectedRootCreationFileTime,
+        ProcessSnapshotEntry[] snapshot)
+    {
+        return BuildVerifiedTerminationOrder(rootPid, expectedRootCreationFileTime, snapshot, null);
+    }
+
+    public static ProcessTarget[] BuildVerifiedTerminationOrder(
+        int rootPid,
+        long expectedRootCreationFileTime,
+        ProcessSnapshotEntry[] snapshot,
+        int[] protectedPids)
+    {
+        HashSet<int> protectedSet = new HashSet<int>();
+        if (protectedPids != null) {
+            for (int i = 0; i < protectedPids.Length; i++) {
+                if (protectedPids[i] > 0) {
+                    protectedSet.Add(protectedPids[i]);
+                }
+            }
+        }
+        if (rootPid <= 4 || expectedRootCreationFileTime <= 0 || protectedSet.Contains(rootPid) || snapshot == null) {
+            return new ProcessTarget[0];
+        }
+        Dictionary<int, List<int>> childrenByPpid = new Dictionary<int, List<int>>();
+        Dictionary<int, long> creationTimes = new Dictionary<int, long>();
+        for (int i = 0; i < snapshot.Length; i++) {
+            ProcessSnapshotEntry entry = snapshot[i];
+            if (entry.ProcessId == rootPid) {
+                if (entry.CreationFileTime <= 0 || entry.CreationFileTime != expectedRootCreationFileTime) {
+                    return new ProcessTarget[0];
+                }
+            }
+            if (entry.ProcessId > 4) {
+                creationTimes[entry.ProcessId] = entry.CreationFileTime;
+                if (entry.ParentProcessId > 0 && entry.ProcessId != entry.ParentProcessId) {
+                    List<int> list;
+                    if (!childrenByPpid.TryGetValue(entry.ParentProcessId, out list)) {
+                        list = new List<int>();
+                        childrenByPpid[entry.ParentProcessId] = list;
+                    }
+                    list.Add(entry.ProcessId);
+                }
+            }
+        }
+        return BuildVerifiedTerminationOrderCore(
+            rootPid,
+            expectedRootCreationFileTime,
+            childrenByPpid,
+            delegate(int pid) {
+                long ft;
+                return creationTimes.TryGetValue(pid, out ft) ? ft : 0L;
+            },
+            protectedSet);
+    }
+
+    public static ProcessTarget[] GetVerifiedDescendantTree(int rootPid, long expectedRootCreationFileTime) {
+        return GetVerifiedDescendantTree(rootPid, expectedRootCreationFileTime, null);
+    }
+
+    public static ProcessTarget[] GetVerifiedDescendantTree(
+        int rootPid,
+        long expectedRootCreationFileTime,
+        int[] extraProtectedPids)
+    {
+        int currentPid = (int)GetCurrentProcessId();
+        HashSet<int> protectedSet = new HashSet<int>();
+        protectedSet.Add(currentPid);
+        if (extraProtectedPids != null) {
+            for (int i = 0; i < extraProtectedPids.Length; i++) {
+                if (extraProtectedPids[i] > 0) {
+                    protectedSet.Add(extraProtectedPids[i]);
+                }
+            }
+        }
+        int cachedParent = _cachedSelfParentPid;
+        if (cachedParent > 0) {
+            protectedSet.Add(cachedParent);
+        }
+        if (rootPid <= 4 || expectedRootCreationFileTime <= 0 || protectedSet.Contains(rootPid)) {
+            return new ProcessTarget[0];
+        }
+        if (GetProcessCreationFileTime(rootPid) != expectedRootCreationFileTime) {
+            return new ProcessTarget[0];
+        }
+
+        Dictionary<int, List<int>> childrenByPpid = new Dictionary<int, List<int>>();
+        int selfParentPid = 0;
+        bool snapOk = false;
+        IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != IntPtr.Zero && snap != INVALID_HANDLE_VALUE) {
+            try {
+                PROCESSENTRY32W pe = new PROCESSENTRY32W();
+                pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                if (Process32FirstW(snap, ref pe)) {
+                    snapOk = true;
+                    do {
+                        if (pe.th32ProcessID <= (uint)int.MaxValue && pe.th32ParentProcessID <= (uint)int.MaxValue) {
+                            int pid = (int)pe.th32ProcessID;
+                            int ppid = (int)pe.th32ParentProcessID;
+                            if (pid == currentPid && ppid > 0) {
+                                selfParentPid = ppid;
+                            }
+                            if (pid > 4 && ppid > 0 && pid != ppid) {
+                                List<int> list;
+                                if (!childrenByPpid.TryGetValue(ppid, out list)) {
+                                    list = new List<int>();
+                                    childrenByPpid[ppid] = list;
+                                }
+                                list.Add(pid);
+                            }
+                        }
+                    } while (Process32NextW(snap, ref pe));
+                }
+            } finally {
+                CloseHandle(snap);
+            }
+        }
+        if (!snapOk) {
+            return new ProcessTarget[0];
+        }
+        if (selfParentPid > 0) {
+            _cachedSelfParentPid = selfParentPid;
+            protectedSet.Add(selfParentPid);
+        }
+        if (protectedSet.Contains(rootPid)) {
+            return new ProcessTarget[0];
+        }
+        if (GetProcessCreationFileTime(rootPid) != expectedRootCreationFileTime) {
+            return new ProcessTarget[0];
+        }
+
+        return BuildVerifiedTerminationOrderCore(
+            rootPid,
+            expectedRootCreationFileTime,
+            childrenByPpid,
+            GetProcessCreationFileTime,
+            protectedSet);
+    }
+
+    public static bool TerminateProcessVerified(int pid, long expectedCreationFileTime) {
+        return TerminateProcessVerified(pid, expectedCreationFileTime, null);
+    }
+
+    public static bool TerminateProcessVerified(int pid, long expectedCreationFileTime, int[] extraProtectedPids) {
+        if (pid <= 4 || expectedCreationFileTime <= 0) {
+            return false;
+        }
+        int currentPid = (int)GetCurrentProcessId();
+        if (pid == currentPid) {
+            return false;
+        }
+        if (extraProtectedPids != null) {
+            for (int i = 0; i < extraProtectedPids.Length; i++) {
+                if (extraProtectedPids[i] == pid) {
+                    return false;
+                }
+            }
+        }
+        int selfParentPid = GetOwnParentProcessId();
+        if (selfParentPid > 0 && pid == selfParentPid) {
+            return false;
+        }
+
+        IntPtr hProc = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
+        if (hProc == IntPtr.Zero) {
+            return false;
+        }
+        try {
+            long actualFt;
+            if (!TryGetCreationFileTimeFromHandle(hProc, out actualFt)) {
+                return false;
+            }
+            if (actualFt != expectedCreationFileTime) {
+                return false;
+            }
+            return TerminateProcess(hProc, 1);
+        } finally {
+            CloseHandle(hProc);
+        }
+    }
+
+    public static TerminateTreeResult TerminateProcessTree(int rootPid, long expectedRootCreationFileTime) {
+        return TerminateProcessTree(rootPid, expectedRootCreationFileTime, null);
+    }
+
+    public static TerminateTreeResult TerminateProcessTree(
+        int rootPid,
+        long expectedRootCreationFileTime,
+        int[] extraProtectedPids)
+    {
+        TerminateTreeResult res = new TerminateTreeResult();
+        ProcessTarget[] targets = GetVerifiedDescendantTree(rootPid, expectedRootCreationFileTime, extraProtectedPids);
+        res.TargetCount = targets.Length;
+        for (int i = 0; i < targets.Length; i++) {
+            ProcessTarget t = targets[i];
+            bool ok = TerminateProcessVerified(t.ProcessId, t.CreationFileTime, extraProtectedPids);
+            if (ok) {
+                res.TerminatedCount++;
+                if (t.ProcessId == rootPid) {
+                    res.RootTerminated = true;
+                }
+            } else {
+                res.SkippedOrFailedCount++;
+            }
+        }
+        return res;
+    }
 }
 '@ -ErrorAction Stop | Out-Null
   }
   $script:NativePathHelperReady = $true
 } catch {
   $script:NativePathHelperReady = $false
+}
+
+$script:GuardParentPid = 0
+if ($script:NativePathHelperReady) {
+  try {
+    $script:GuardParentPid = [LtsGuardNativePath]::GetOwnParentProcessId()
+  } catch {
+    $script:GuardParentPid = 0
+  }
 }
 
 function Resolve-NormalizedPath {
@@ -425,9 +853,20 @@ function Confirm-ProcessIdentity {
   param(
     [int]$ProcessId,
     [DateTime]$ExpectedCreationDate,
-    [string]$ExpectedCommandLine
+    [string]$ExpectedCommandLine,
+    [long]$ExpectedCreationFileTime = 0
   )
+  $liveDotNet = $null
   try {
+    if ($ExpectedCreationFileTime -gt 0) {
+      if (-not $script:NativePathHelperReady) {
+        return $false
+      }
+      $ftBefore = [LtsGuardNativePath]::GetProcessCreationFileTime($ProcessId)
+      if ($ftBefore -ne $ExpectedCreationFileTime) {
+        return $false
+      }
+    }
     $liveCim = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $liveCim -or -not $liveCim.CreationDate) {
       return $false
@@ -446,9 +885,23 @@ function Confirm-ProcessIdentity {
     if ($diffMs -gt 50) {
       return $false
     }
+    if ($ExpectedCreationFileTime -gt 0) {
+      $ftAfter = [LtsGuardNativePath]::GetProcessCreationFileTime($ProcessId)
+      if ($ftAfter -ne $ExpectedCreationFileTime) {
+        return $false
+      }
+      $ftDiffMs = [math]::Abs(([DateTime]::FromFileTimeUtc($ftAfter) - $ExpectedCreationDate.ToUniversalTime()).TotalMilliseconds)
+      if ($ftDiffMs -gt 50) {
+        return $false
+      }
+    }
     return $true
   } catch {
     return $false
+  } finally {
+    if ($null -ne $liveDotNet) {
+      try { $liveDotNet.Dispose() } catch { }
+    }
   }
 }
 
@@ -466,7 +919,7 @@ try {
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $logPath) | Out-Null
   Write-GuardLog "Started local_orphan_guard (root=$WorkspaceRoot poll=${PollSeconds}s max_ws=${MaxWorkingSetMB}MB max_priv=${MaxPrivateMB}MB dry_run=$($DryRun.IsPresent))"
   if (-not $script:NativePathHelperReady) {
-    Write-GuardLog "WARN: Native canonical path helper unavailable; falling back to Path.GetFullPath (8.3/junction resolution reduced)."
+    Write-GuardLog "WARN: Native Win32 helper unavailable; falling back to Path.GetFullPath (8.3/junction resolution reduced) and disabling unverified process termination."
   }
 
   $lastOuterErrUtc = [DateTime]::MinValue
@@ -476,12 +929,17 @@ try {
       $allProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
       if ($allProcs) {
         $procCreated = @{}
-        foreach ($p in $allProcs) { $procCreated[[int]$p.ProcessId] = $p.CreationDate }
+        foreach ($p in $allProcs) {
+          $procCreated[[int]$p.ProcessId] = $p.CreationDate
+          if ($script:GuardParentPid -le 0 -and [int]$p.ProcessId -eq $PID -and [int]$p.ParentProcessId -gt 0) {
+            $script:GuardParentPid = [int]$p.ParentProcessId
+          }
+        }
 
         foreach ($p in $allProcs) {
           if ($p.Name -notmatch '(?i)^python.*\.exe$') { continue }
           $pid0 = [int]$p.ProcessId
-          if ($pid0 -le 4 -or $pid0 -eq $PID) { continue }
+          if ($pid0 -le 4 -or $pid0 -eq $PID -or ($script:GuardParentPid -gt 0 -and $pid0 -eq $script:GuardParentPid)) { continue }
           if (-not $p.CreationDate) { continue }
 
           $cmdRaw = [string]$p.CommandLine
@@ -503,6 +961,8 @@ try {
           $wsMB = 0
           $privMB = 0
           $startTime = $null
+          $rootCreationFt = [long]0
+          $dotNetP = $null
           try {
             $dotNetP = Get-Process -Id $pid0 -ErrorAction Stop
             if (-not $dotNetP) { continue }
@@ -510,10 +970,20 @@ try {
             if ([math]::Abs(($startTime - $p.CreationDate).TotalMilliseconds) -gt 50) {
               continue
             }
+            if ($script:NativePathHelperReady) {
+              $rootCreationFt = [LtsGuardNativePath]::GetProcessCreationFileTime($pid0)
+              if ($rootCreationFt -le 0) { continue }
+              $ftDiffMs = [math]::Abs(([DateTime]::FromFileTimeUtc($rootCreationFt) - $p.CreationDate.ToUniversalTime()).TotalMilliseconds)
+              if ($ftDiffMs -gt 50) { continue }
+            }
             $wsMB = [math]::Round($dotNetP.WorkingSet64 / 1MB, 0)
             $privMB = [math]::Round($dotNetP.PrivateMemorySize64 / 1MB, 0)
           } catch {
             continue
+          } finally {
+            if ($null -ne $dotNetP) {
+              try { $dotNetP.Dispose() } catch { }
+            }
           }
 
           $reason = ''
@@ -530,23 +1000,29 @@ try {
             $snippet = Hide-SensitiveCmdText -Text $cmdRaw
             if ($snippet.Length -gt 140) { $snippet = $snippet.Substring(0, 140) }
 
-            # Re-verify PID identity (CreationDate + CommandLine + StartTime) immediately before termination
-            if (-not (Confirm-ProcessIdentity -ProcessId $pid0 -ExpectedCreationDate $p.CreationDate -ExpectedCommandLine $cmdRaw)) {
+            # Re-verify PID identity (CreationDate + CommandLine + StartTime + Win32 FILETIME) immediately before termination
+            if (-not (Confirm-ProcessIdentity -ProcessId $pid0 -ExpectedCreationDate $p.CreationDate -ExpectedCommandLine $cmdRaw -ExpectedCreationFileTime $rootCreationFt)) {
               Write-GuardLog "SKIPPING pid=$pid0 (process exited or PID recycled before termination) reason=$reason"
               continue
             }
 
             if ($DryRun) {
               Write-GuardLog "[DRY-RUN] WOULD KILL pid=$pid0 reason=$reason cmd=$snippet"
+            } elseif (-not $script:NativePathHelperReady -or $rootCreationFt -le 0) {
+              Write-GuardLog "WARN: Native Win32 process helper unavailable; refusing unverified termination for pid=$pid0 reason=$reason"
             } else {
               Write-GuardLog "KILLING pid=$pid0 reason=$reason cmd=$snippet"
               try {
-                & taskkill.exe /PID $pid0 /T /F 2>$null | Out-Null
-                if ($LASTEXITCODE -ne 0) {
-                  Write-GuardLog "WARN: taskkill exited rc=$LASTEXITCODE for pid=$pid0 (no unverified fallback kill)"
+                $killRes = [LtsGuardNativePath]::TerminateProcessTree($pid0, $rootCreationFt)
+                if ($killRes.TargetCount -eq 0) {
+                  Write-GuardLog "SKIPPING pid=$pid0 (process exited, protected, or PID recycled during snapshot)"
+                } elseif (-not $killRes.RootTerminated -and $killRes.TerminatedCount -eq 0) {
+                  Write-GuardLog "WARN: native TerminateProcessTree terminated 0/$($killRes.TargetCount) processes for pid=$pid0 (skipped_or_failed=$($killRes.SkippedOrFailedCount))"
+                } else {
+                  Write-GuardLog "KILLED pid=$pid0 tree (terminated=$($killRes.TerminatedCount)/$($killRes.TargetCount) root_terminated=$($killRes.RootTerminated) skipped_or_failed=$($killRes.SkippedOrFailedCount))"
                 }
               } catch {
-                Write-GuardLog "WARN: taskkill failed for pid=$pid0 ($($_.Exception.Message))"
+                Write-GuardLog "WARN: native TerminateProcessTree failed for pid=$pid0 ($($_.Exception.Message))"
               }
             }
           }

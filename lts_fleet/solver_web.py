@@ -735,7 +735,7 @@ def _merge_worked_entries(
         _finite_float_or_zero(base.get("last_ts_epoch")),
         _finite_float_or_zero(incoming.get("last_ts_epoch")),
     )
-    return {
+    merged: dict[str, Any] = {
         "root_id": rid,
         "category": cat,
         "local_proofs": proofs,
@@ -747,10 +747,37 @@ def _merge_worked_entries(
         "workers": workers,
         "last_ts_epoch": last_ts,
     }
+    if "root_solved" in base or "root_solved" in incoming:
+        base_rs = (
+            bool(base.get("root_solved"))
+            if "root_solved" in base
+            else (_nonneg_int(base.get("local_proofs")) > 0)
+        )
+        inc_rs = (
+            bool(incoming.get("root_solved"))
+            if "root_solved" in incoming
+            else (_nonneg_int(incoming.get("local_proofs")) > 0)
+        )
+        merged["root_solved"] = base_rs or inc_rs
+    return merged
 
 
-def _local_status(proofs: int, reductions: int, queued: int, rescues: int) -> str:
-    if proofs > 0:
+def _wp_root_solved(wp: dict[str, Any], proofs: int) -> bool:
+    """Return True when the root problem itself is accepted, with fallback for legacy mocks."""
+    if "root_solved" in wp:
+        return bool(wp.get("root_solved"))
+    return proofs > 0
+
+
+def _local_status(
+    proofs: int,
+    reductions: int,
+    queued: int,
+    rescues: int,
+    *,
+    root_solved: bool = False,
+) -> str:
+    if root_solved:
         return "proved"
     if reductions > 0:
         return "reduced"
@@ -758,6 +785,8 @@ def _local_status(proofs: int, reductions: int, queued: int, rescues: int) -> st
         return "queued"
     if rescues > 0:
         return "rescue"
+    if proofs > 0:
+        return "reduced"
     return ""
 
 
@@ -980,7 +1009,13 @@ def _build_worked_node(
     rescues = _nonneg_int(wp.get("local_rescues"))
     total_raw = _nonneg_int(wp.get("local_total"))
     is_worked = (total_raw > 0) or (proofs + reductions + queued + rescues > 0)
-    lstatus = _local_status(proofs, reductions, queued, rescues)
+    lstatus = _local_status(
+        proofs,
+        reductions,
+        queued,
+        rescues,
+        root_solved=_wp_root_solved(wp, proofs),
+    )
     harnesses = _clean_str_list(wp.get("harnesses"))
     workers = _clean_str_list(wp.get("workers"))
     last_ts = _finite_float_or_zero(wp.get("last_ts_epoch"))
@@ -1059,7 +1094,13 @@ def build_web_view(
                 _accum_bucket(
                     cat_buckets[eff_cat],
                     is_worked=is_worked,
-                    lstatus=_local_status(proofs, reductions, queued, rescues),
+                    lstatus=_local_status(
+                        proofs,
+                        reductions,
+                        queued,
+                        rescues,
+                        root_solved=_wp_root_solved(wp, proofs),
+                    ),
                     upstream_reduced=_is_upstream_reduced(rid, upstream_roots, fallback_id=orig_id),
                     kind=eff_kind,
                     harnesses=_clean_str_list(wp.get("harnesses")),
@@ -1089,7 +1130,13 @@ def build_web_view(
             _accum_bucket(
                 cat_buckets[eff_cat],
                 is_worked=is_worked,
-                lstatus=_local_status(proofs, reductions, queued, rescues),
+                lstatus=_local_status(
+                    proofs,
+                    reductions,
+                    queued,
+                    rescues,
+                    root_solved=_wp_root_solved(wp, proofs),
+                ),
                 upstream_reduced=_is_upstream_reduced(
                     rid,
                     upstream_roots,
@@ -1187,7 +1234,13 @@ def build_web_view(
                 _touch_fields(
                     eff_fields,
                     is_worked=is_worked,
-                    lstatus=_local_status(proofs, reductions, queued, rescues),
+                    lstatus=_local_status(
+                        proofs,
+                        reductions,
+                        queued,
+                        rescues,
+                        root_solved=_wp_root_solved(wp, proofs),
+                    ),
                     upstream_reduced=_is_upstream_reduced(rid, upstream_roots, fallback_id=orig_id),
                     kind=eff_kind,
                     harnesses=_clean_str_list(wp.get("harnesses")),
@@ -1215,7 +1268,13 @@ def build_web_view(
             _touch_fields(
                 eff_fields,
                 is_worked=is_worked,
-                lstatus=_local_status(proofs, reductions, queued, rescues),
+                lstatus=_local_status(
+                    proofs,
+                    reductions,
+                    queued,
+                    rescues,
+                    root_solved=_wp_root_solved(wp, proofs),
+                ),
                 upstream_reduced=_is_upstream_reduced(
                     rid,
                     upstream_roots,

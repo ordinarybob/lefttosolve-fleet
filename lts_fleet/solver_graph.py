@@ -549,6 +549,38 @@ def build_worked_problem_index(cfg: FleetConfig) -> dict[str, Any]:
         return _build_worked_problem_index_unlocked(cfg, cache_key)
 
 
+def _classify_local_pid_status(
+    *,
+    in_site: bool,
+    in_done: bool,
+    in_queued: bool,
+    in_raced: bool,
+    site_ts: float = -1.0,
+    done_ts: float = -1.0,
+    queued_ts: float = -1.0,
+    raced_ts: float = -1.0,
+) -> str:
+    """Classify a local target using timestamp-ordered site/queue/raced/done/rescue rules."""
+    if in_site:
+        if in_queued and site_ts >= 0.0 and queued_ts > site_ts:
+            return "queued_local"
+        return "accepted"
+    d_ts = done_ts if in_done else -1.0
+    q_ts = queued_ts if in_queued else -1.0
+    r_ts = raced_ts if in_raced else -1.0
+    if in_queued and q_ts >= d_ts and q_ts >= r_ts:
+        return "queued_local"
+    if in_raced and r_ts > d_ts and r_ts > q_ts:
+        return "raced"
+    if in_done and not in_queued:
+        return "accepted"
+    if in_queued:
+        return "queued_local"
+    if in_raced:
+        return "raced"
+    return "rescue"
+
+
 def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> dict[str, Any]:
     pool_history = _load_pool_log_history(cfg)
     current_worker_meta = _load_worker_model_effort(cfg)
@@ -562,9 +594,16 @@ def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> di
                 "root_id": root_id,
                 "category": cat_key,
                 "category_label": cat_label,
-                "proof_ids": set(),
-                "reduction_ids": set(),
+                "site_ids": set(),
+                "site_proof_ids": set(),
+                "site_reduction_ids": set(),
+                "site_ts_by_pid": {},
+                "done_ids": set(),
+                "done_proof_ts": {},
+                "done_reduction_ts": {},
+                "done_ts_by_pid": {},
                 "queued_ids": set(),
+                "queued_ts_by_pid": {},
                 "rescue_ids": set(),
                 "workers": set(),
                 "harnesses": set(),
@@ -594,15 +633,25 @@ def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> di
 
     # 1. handoff/done/*.json
     for rec in _scan_handoff_dir(cfg.paths.handoff_done, cfg=cfg):
-        root_id = _extract_root_id(rec["pid"])
+        pid = rec["pid"]
+        root_id = _extract_root_id(pid)
         if not root_id:
             continue
         b = _bucket(root_id)
+        b["done_ids"].add(pid)
+        rec_ts = _finite_float_or_none(rec.get("ts_epoch"))
+        ts_val = float(rec_ts) if rec_ts is not None else -1.0
+        if rec_ts is not None:
+            b["done_ts_by_pid"][pid] = max(b["done_ts_by_pid"].get(pid, -1.0), ts_val)
         if rec["is_reduction"]:
-            b["reduction_ids"].add(rec["pid"])
+            prev_r = b["done_reduction_ts"].get(pid)
+            if prev_r is None or ts_val > prev_r:
+                b["done_reduction_ts"][pid] = ts_val
         else:
-            b["proof_ids"].add(rec["pid"])
-        _touch(b, rec["ts_epoch"], rec["worker"], rec.get("harness", ""))
+            prev_p = b["done_proof_ts"].get(pid)
+            if prev_p is None or ts_val > prev_p:
+                b["done_proof_ts"][pid] = ts_val
+        _touch(b, rec_ts, rec["worker"], rec.get("harness", ""))
 
     # 2. .oma/batch/{site.tsv, queue.tsv, sending.tsv}
     try:
@@ -631,11 +680,15 @@ def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> di
                 if not root_id:
                     continue
                 b = _bucket(root_id)
+                b["site_ids"].add(pid)
+                sts = _finite_float_or_none(parsed_ts) or fm_ts
+                if sts is not None:
+                    b["site_ts_by_pid"][pid] = max(b["site_ts_by_pid"].get(pid, -1.0), float(sts))
                 if rel_path.startswith("reductions/") or _is_reduction_id(pid):
-                    b["reduction_ids"].add(pid)
+                    b["site_reduction_ids"].add(pid)
                 else:
-                    b["proof_ids"].add(pid)
-                _touch(b, _finite_float_or_none(parsed_ts) or fm_ts)
+                    b["site_proof_ids"].add(pid)
+                _touch(b, sts)
 
         for qname in ("queue.tsv", "sending.tsv"):
             qfp = bdir / qname
@@ -652,7 +705,10 @@ def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> di
                     continue
                 b = _bucket(root_id)
                 b["queued_ids"].add(pid)
-                _touch(b, _finite_float_or_none(parsed_ts) or fm_ts)
+                qts = _finite_float_or_none(parsed_ts) or fm_ts
+                if qts is not None:
+                    b["queued_ts_by_pid"][pid] = max(b["queued_ts_by_pid"].get(pid, -1.0), float(qts))
+                _touch(b, qts)
 
     # 3. Active rescue bundles
     try:
@@ -701,11 +757,55 @@ def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> di
     cat_stats: dict[str, dict[str, Any]] = {}
     problems: list[dict[str, Any]] = []
     for b in buckets.values():
-        accepted_ids = b["proof_ids"] | b["reduction_ids"]
-        queued_only = b["queued_ids"] - accepted_ids
-        rescue_only = b["rescue_ids"] - accepted_ids - queued_only
-        local_proofs = len(b["proof_ids"])
-        local_reductions = len(b["reduction_ids"])
+        site_ids: set[str] = b["site_ids"]
+        site_proof_ids: set[str] = b["site_proof_ids"]
+        site_ts_by_pid: dict[str, float] = b["site_ts_by_pid"]
+        done_ids: set[str] = b["done_ids"]
+        done_proof_ts: dict[str, float] = b["done_proof_ts"]
+        done_reduction_ts: dict[str, float] = b["done_reduction_ts"]
+        done_ts_by_pid: dict[str, float] = b["done_ts_by_pid"]
+        queued_ids: set[str] = b["queued_ids"]
+        queued_ts_by_pid: dict[str, float] = b["queued_ts_by_pid"]
+        rescue_ids: set[str] = b["rescue_ids"]
+
+        proof_ids: set[str] = set()
+        reduction_ids: set[str] = set()
+        queued_only: set[str] = set()
+        rescue_only: set[str] = set()
+
+        for pid in (site_ids | done_ids | queued_ids | rescue_ids):
+            status = _classify_local_pid_status(
+                in_site=(pid in site_ids),
+                in_done=(pid in done_ids),
+                in_queued=(pid in queued_ids),
+                in_raced=False,
+                site_ts=site_ts_by_pid.get(pid, -1.0),
+                done_ts=done_ts_by_pid.get(pid, -1.0),
+                queued_ts=queued_ts_by_pid.get(pid, -1.0),
+            )
+            if status == "accepted":
+                if _is_reduction_id(pid):
+                    reduction_ids.add(pid)
+                elif pid in site_ids:
+                    if pid in site_proof_ids:
+                        proof_ids.add(pid)
+                    else:
+                        reduction_ids.add(pid)
+                else:
+                    in_dp = pid in done_proof_ts
+                    in_dr = pid in done_reduction_ts
+                    if in_dr and (not in_dp or done_reduction_ts[pid] > done_proof_ts[pid]):
+                        reduction_ids.add(pid)
+                    else:
+                        proof_ids.add(pid)
+            elif status == "queued_local":
+                queued_only.add(pid)
+            elif status == "rescue":
+                rescue_only.add(pid)
+
+        root_solved = b["root_id"] in proof_ids
+        local_proofs = len(proof_ids)
+        local_reductions = len(reduction_ids)
         local_queued = len(queued_only)
         local_rescues = len(rescue_only)
         local_total = local_proofs + local_reductions + local_queued + local_rescues
@@ -714,6 +814,7 @@ def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> di
                 "root_id": b["root_id"],
                 "category": b["category"],
                 "category_label": b["category_label"],
+                "root_solved": root_solved,
                 "local_proofs": local_proofs,
                 "local_reductions": local_reductions,
                 "local_queued": local_queued,
@@ -735,7 +836,7 @@ def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> di
             },
         )
         cs["count"] += 1
-        if local_proofs > 0:
+        if root_solved:
             cs["solved_count"] += 1
         if local_rescues > 0:
             cs["rescue_count"] += 1
@@ -1402,6 +1503,7 @@ def _collect_local_nodes(
             if cur_end is None or ts > cur_end:
                 e["end_ts"] = ts
 
+    site_ts_by_pid: dict[str, float] = {}
     done_ts_by_pid: dict[str, float] = {}
     queued_ts_by_pid: dict[str, float] = {}
     raced_ts_by_pid: dict[str, float] = {}
@@ -1455,8 +1557,11 @@ def _collect_local_nodes(
                 if not pid or not _matches_root(pid, root_id):
                     continue
                 site_ids.add(pid)
+                sts = _finite_float_or_none(parsed_ts) or fm_ts
+                if sts is not None:
+                    site_ts_by_pid[pid] = max(site_ts_by_pid.get(pid, -1.0), float(sts))
                 e = _entry(pid)
-                _update_ts(e, _finite_float_or_none(parsed_ts) or fm_ts, is_end=True)
+                _update_ts(e, sts, is_end=True)
 
         for qname in ("queue.tsv", "sending.tsv"):
             qfp = bdir / qname
@@ -1488,6 +1593,12 @@ def _collect_local_nodes(
         e = _entry(pid)
         if not e["worker"] and rec["worker"]:
             e["worker"] = rec["worker"]
+        if not e["harness"] and rec.get("harness"):
+            e["harness"] = rec["harness"]
+        if not e["model"] and rec.get("model"):
+            e["model"] = rec["model"]
+        if not e["effort"] and rec.get("effort"):
+            e["effort"] = rec["effort"]
         if e["proof_bytes"] is None and rec["proof_bytes"] is not None:
             e["proof_bytes"] = rec["proof_bytes"]
         if not e["bundle_type"] and rec["bundle_type"]:
@@ -1592,24 +1703,16 @@ def _collect_local_nodes(
     all_local_pids = site_ids | done_ids | queued_ids | raced_ids | rescue_ids
     out: dict[str, dict[str, Any]] = {}
     for pid in all_local_pids:
-        if pid in site_ids:
-            local_status = "accepted"
-        else:
-            d_ts = done_ts_by_pid.get(pid, -1.0) if pid in done_ids else -1.0
-            q_ts = queued_ts_by_pid.get(pid, -1.0) if pid in queued_ids else -1.0
-            r_ts = raced_ts_by_pid.get(pid, -1.0) if pid in raced_ids else -1.0
-            if pid in queued_ids and q_ts >= d_ts and q_ts >= r_ts:
-                local_status = "queued_local"
-            elif pid in raced_ids and r_ts > d_ts and r_ts > q_ts:
-                local_status = "raced"
-            elif pid in done_ids and pid not in queued_ids:
-                local_status = "accepted"
-            elif pid in queued_ids:
-                local_status = "queued_local"
-            elif pid in raced_ids:
-                local_status = "raced"
-            else:
-                local_status = "rescue"
+        local_status = _classify_local_pid_status(
+            in_site=(pid in site_ids),
+            in_done=(pid in done_ids),
+            in_queued=(pid in queued_ids),
+            in_raced=(pid in raced_ids),
+            site_ts=site_ts_by_pid.get(pid, -1.0),
+            done_ts=done_ts_by_pid.get(pid, -1.0),
+            queued_ts=queued_ts_by_pid.get(pid, -1.0),
+            raced_ts=raced_ts_by_pid.get(pid, -1.0),
+        )
 
         e = node_meta[pid]
         worker = e["worker"]
@@ -1724,7 +1827,11 @@ def build_problem_graph(
     cat_key, cat_label = _category_for_root(rid)
 
     local_by_id = _collect_local_nodes(cfg, rid)
-    local_fleet_ids = set(local_by_id.keys())
+    local_fleet_ids = {
+        pid
+        for pid, info in local_by_id.items()
+        if info.get("local_status") in ("accepted", "queued_local", "rescue")
+    }
 
     upstream_payload, upstream_status, upstream_fetched_epoch = _fetch_upstream_problem(
         cfg,
