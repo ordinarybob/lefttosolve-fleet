@@ -66,6 +66,13 @@ _REDUCTION_END_RE = re.compile(r"\.R\d+$")
 _LAST_SEG_RE = re.compile(r"\.([RH]\d+)$")
 _SEG_LABEL_RE = re.compile(r"^([RH])(\d+)$")
 _DONE_WORKER_RE = re.compile(r"_solver-([A-Za-z0-9-]+)_")
+_POOL_LOG_NAME_RE = re.compile(r"^pool_([A-Za-z0-9-]+)_([A-Za-z0-9]+)\.log(?:\.(\d+))?\Z")
+_POOL_LOG_START_RE = re.compile(r"=== lts-fleet pool start @ ([0-9T:\-]+Z) ")
+_KNOWN_POOL_HARNESS_NAMES: frozenset[str] = frozenset(
+    {"codex", "claude-code", "antigravity", "gemini-cli", "grok-build"}
+)
+_POOL_HISTORY_CACHE_LOCK = threading.Lock()
+_POOL_HISTORY_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, list[tuple[str, float, float]]]]] = {}
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _CATEGORY_LABELS: dict[str, str] = {
@@ -315,6 +322,16 @@ def _read_json_dict_safe(
     return obj if isinstance(obj, dict) else None
 
 
+def _extract_attr_str(obj: dict[str, Any], key: str, *, lower: bool = False) -> str:
+    raw = obj.get(key)
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s or s.lower() == "unknown":
+        return ""
+    return s.lower() if lower else s
+
+
 def _extract_handoff_items(
     obj: dict[str, Any],
     filename: str,
@@ -322,6 +339,9 @@ def _extract_handoff_items(
 ) -> list[dict[str, Any]]:
     """Extract normalized problem records from a single or atomic_multi handoff JSON."""
     top_worker = _safe_worker_id(obj.get("solver")) or _safe_worker_id(obj.get("worker")) or _worker_from_filename(filename)
+    top_harness = _extract_attr_str(obj, "harness", lower=True)
+    top_model = _extract_attr_str(obj, "model")
+    top_effort = _extract_attr_str(obj, "effort", lower=True)
     top_ts = _parse_epoch(obj.get("handoff_utc")) or _parse_epoch(obj.get("ts_epoch")) or _parse_epoch(obj.get("ts")) or _finite_float_or_none(file_mtime)
     bundle_type = str(obj.get("bundle_type") or "").strip()
     raw_items = obj.get("items")
@@ -344,6 +364,9 @@ def _extract_handoff_items(
                     {
                         "pid": pid,
                         "worker": iw,
+                        "harness": _extract_attr_str(it, "harness", lower=True) or top_harness,
+                        "model": _extract_attr_str(it, "model") or top_model,
+                        "effort": _extract_attr_str(it, "effort", lower=True) or top_effort,
                         "is_reduction": is_red,
                         "proof_bytes": pbytes,
                         "bundle_type": eff_bundle,
@@ -358,6 +381,9 @@ def _extract_handoff_items(
                     {
                         "pid": pid,
                         "worker": top_worker,
+                        "harness": top_harness,
+                        "model": top_model,
+                        "effort": top_effort,
                         "is_reduction": _is_reduction_id(pid),
                         "proof_bytes": None,
                         "bundle_type": eff_bundle,
@@ -376,6 +402,9 @@ def _extract_handoff_items(
             {
                 "pid": pid,
                 "worker": top_worker,
+                "harness": top_harness,
+                "model": top_model,
+                "effort": top_effort,
                 "is_reduction": kind_raw == "reduction" or _is_reduction_id(pid),
                 "proof_bytes": pbytes,
                 "bundle_type": bundle_type or "single",
@@ -521,6 +550,8 @@ def build_worked_problem_index(cfg: FleetConfig) -> dict[str, Any]:
 
 
 def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> dict[str, Any]:
+    pool_history = _load_pool_log_history(cfg)
+    current_worker_meta = _load_worker_model_effort(cfg)
     buckets: dict[str, dict[str, Any]] = {}
 
     def _bucket(root_id: str) -> dict[str, Any]:
@@ -547,7 +578,13 @@ def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> di
             b["last_ts_epoch"] = ts
         if worker:
             b["workers"].add(worker)
-            h = _safe_harness(cfg, worker, explicit_harness)
+            h, _m, _e = _resolve_historical_worker_attr(
+                worker,
+                ts,
+                explicit_harness=explicit_harness,
+                pool_history=pool_history,
+                current_worker_meta=current_worker_meta,
+            )
             if h:
                 b["harnesses"].add(h)
         elif isinstance(explicit_harness, str) and explicit_harness.strip():
@@ -565,7 +602,7 @@ def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> di
             b["reduction_ids"].add(rec["pid"])
         else:
             b["proof_ids"].add(rec["pid"])
-        _touch(b, rec["ts_epoch"], rec["worker"])
+        _touch(b, rec["ts_epoch"], rec["worker"], rec.get("harness", ""))
 
     # 2. .oma/batch/{site.tsv, queue.tsv, sending.tsv}
     try:
@@ -717,6 +754,150 @@ def _build_worked_problem_index_unlocked(cfg: FleetConfig, cache_key: str) -> di
     with _INDEX_CACHE_LOCK:
         _INDEX_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(result))
     return result
+
+
+def _pool_name_to_harness(cfg: FleetConfig, pool_name: str) -> str:
+    pn = str(pool_name or "").strip().lower()
+    if not pn:
+        return ""
+    for pool in cfg.pools or ():
+        if not isinstance(pool, dict):
+            continue
+        if str(pool.get("name") or "default").strip().lower() == pn:
+            h = str(pool.get("harness") or "").strip().lower()
+            if h:
+                return h
+    if pn == "default":
+        return "codex"
+    if pn in _KNOWN_POOL_HARNESS_NAMES:
+        return pn
+    return ""
+
+
+def _load_pool_log_history(cfg: FleetConfig) -> dict[str, list[tuple[str, float, float]]]:
+    """Infer `{worker_id: [(harness, first_start_ts, last_active_ts), ...]}` from `logs/daemons/pool_*.log*`."""
+    logs_dir = cfg.paths.daemon_logs_dir
+    if not logs_dir.is_dir() or is_link_or_junction(logs_dir):
+        return {}
+    dir_key = os.path.normcase(str(logs_dir))
+    grouped: dict[tuple[str, str], list[tuple[int, Path, int, int]]] = {}
+    sig_items: list[tuple[str, int, int]] = []
+    try:
+        with os.scandir(logs_dir) as it:
+            for ent in it:
+                m = _POOL_LOG_NAME_RE.match(ent.name)
+                if not m:
+                    continue
+                pool_name = m.group(1).lower()
+                worker = _safe_worker_id(m.group(2))
+                if not worker:
+                    continue
+                rot_idx = int(m.group(3)) if m.group(3) else 0
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                mt_ns = int(st.st_mtime_ns)
+                sz = int(st.st_size)
+                sig_items.append((ent.name, mt_ns, sz))
+                grouped.setdefault((worker, pool_name), []).append((rot_idx, Path(ent.path), mt_ns, sz))
+    except OSError:
+        return {}
+
+    sig_items.sort()
+    sig = tuple(sig_items)
+    with _POOL_HISTORY_CACHE_LOCK:
+        cached = _POOL_HISTORY_CACHE.get(dir_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+    out: dict[str, list[tuple[str, float, float]]] = {}
+    for (worker, pool_name), files in grouped.items():
+        harness = _pool_name_to_harness(cfg, pool_name)
+        if not harness:
+            continue
+        files.sort(key=lambda t: t[0], reverse=True)  # oldest rotated file first
+        first_start: float | None = None
+        last_mtime = max(t[2] for t in files) / 1e9
+        for _rot, fp, mt_ns, _sz in files:
+            if is_link_or_junction(fp):
+                continue
+            try:
+                with fp.open("r", encoding="utf-8", errors="replace") as fh:
+                    head = fh.read(65536)
+            except OSError:
+                continue
+            m_start = _POOL_LOG_START_RE.search(head)
+            if m_start:
+                ep = _parse_epoch(m_start.group(1))
+                if ep is not None and (first_start is None or ep < first_start):
+                    first_start = ep
+            if first_start is not None:
+                break
+        if first_start is None:
+            first_start = min(t[2] for t in files) / 1e9
+        out.setdefault(worker, []).append((harness, float(first_start), float(last_mtime)))
+
+    for worker_recs in out.values():
+        worker_recs.sort(key=lambda t: (t[1], t[2]))
+
+    with _POOL_HISTORY_CACHE_LOCK:
+        _POOL_HISTORY_CACHE[dir_key] = (sig, out)
+    return out
+
+
+def _resolve_historical_worker_attr(
+    worker: str,
+    ts_epoch: float | None,
+    *,
+    explicit_harness: Any = "",
+    explicit_model: str = "",
+    explicit_effort: str = "",
+    pool_history: dict[str, list[tuple[str, float, float]]],
+    current_worker_meta: dict[str, dict[str, str]],
+) -> tuple[str, str, str]:
+    """Resolve `(harness, model, effort)` preferring explicit stamp, then pool-log history, then current config."""
+    wm = current_worker_meta.get(worker, {}) if worker else {}
+    cur_h = str(wm.get("harness") or "").strip().lower()
+    cur_m = str(wm.get("model") or "").strip()
+    cur_e = str(wm.get("effort") or "").strip().lower()
+
+    eh = explicit_harness.strip().lower() if isinstance(explicit_harness, str) else ""
+    if eh == "unknown":
+        eh = ""
+    if eh:
+        m = explicit_model or (cur_m if eh == cur_h else "")
+        e = explicit_effort or (cur_e if eh == cur_h else "")
+        return eh, m, e
+
+    if not worker:
+        return "", explicit_model, explicit_effort
+
+    hist = pool_history.get(worker) or []
+    if hist:
+        chosen_h = ""
+        if ts_epoch is not None and math.isfinite(ts_epoch):
+            covering = [rec for rec in hist if (rec[1] - 60.0) <= ts_epoch <= (rec[2] + 300.0)]
+            if covering:
+                covering.sort(key=lambda rec: rec[1], reverse=True)
+                chosen_h = covering[0][0]
+            else:
+                after_ok = [rec for rec in hist if ts_epoch <= (rec[2] + 300.0)]
+                if after_ok:
+                    after_ok.sort(key=lambda rec: rec[1])
+                    chosen_h = after_ok[0][0]
+        else:
+            distinct_h = {rec[0] for rec in hist}
+            if len(distinct_h) == 1:
+                chosen_h = next(iter(distinct_h))
+        if chosen_h:
+            m = explicit_model or (cur_m if chosen_h == cur_h else "")
+            e = explicit_effort or (cur_e if chosen_h == cur_h else "")
+            return chosen_h, m, e
+
+    if cur_h:
+        return cur_h, explicit_model or cur_m, explicit_effort or cur_e
+    return "", explicit_model, explicit_effort
 
 
 def _load_worker_model_effort(cfg: FleetConfig) -> dict[str, dict[str, str]]:
@@ -1185,6 +1366,8 @@ def _collect_local_nodes(
             e = {
                 "worker": "",
                 "harness": "",
+                "model": "",
+                "effort": "",
                 "proof_bytes": None,
                 "proven_lemmas": None,
                 "sorry_count": None,
@@ -1234,6 +1417,12 @@ def _collect_local_nodes(
         e = _entry(pid)
         if rec["worker"]:
             e["worker"] = rec["worker"]
+        if rec.get("harness"):
+            e["harness"] = rec["harness"]
+        if rec.get("model"):
+            e["model"] = rec["model"]
+        if rec.get("effort"):
+            e["effort"] = rec["effort"]
         if rec["proof_bytes"] is not None:
             e["proof_bytes"] = rec["proof_bytes"]
         if rec["bundle_type"]:
@@ -1377,6 +1566,8 @@ def _collect_local_nodes(
                 compile_window_only.setdefault(worker, []).append((ev_ts, is_pass))
         elif kind in _ATTRIBUTION_EVENT_KINDS:
             ev_harness = ev.get("harness")
+            ev_model = _extract_attr_str(ev, "model")
+            ev_effort = _extract_attr_str(ev, "effort", lower=True)
             ev_bytes = _nonneg_int_or_none(ev.get("bytes") if kind in ("handoff", "atomic_handoff") else None)
             for pid in _extract_event_problem_ids(ev):
                 if pid not in node_meta:
@@ -1386,12 +1577,17 @@ def _collect_local_nodes(
                     e["worker"] = worker
                 if not e["harness"] and isinstance(ev_harness, str) and ev_harness.strip():
                     e["harness"] = ev_harness.strip().lower()
+                if not e["model"] and ev_model:
+                    e["model"] = ev_model
+                if not e["effort"] and ev_effort:
+                    e["effort"] = ev_effort
                 if e["proof_bytes"] is None and ev_bytes is not None and kind == "handoff":
                     e["proof_bytes"] = ev_bytes
                 _update_ts(e, ev_ts, is_handoff=(kind in ("handoff", "atomic_handoff")), is_end=True)
 
-    # 6. Pool config + runtime model/effort metadata
+    # 6. Historical pool-log recovery + pool config / runtime model/effort metadata
     worker_meta = _load_worker_model_effort(cfg)
+    pool_history = _load_pool_log_history(cfg)
 
     all_local_pids = site_ids | done_ids | queued_ids | raced_ids | rescue_ids
     out: dict[str, dict[str, Any]] = {}
@@ -1417,13 +1613,17 @@ def _collect_local_nodes(
 
         e = node_meta[pid]
         worker = e["worker"]
-        wm = worker_meta.get(worker, {}) if worker else {}
-        harness = _safe_harness(cfg, worker, e["harness"] or wm.get("harness", ""))
-        model = str(wm.get("model") or "")
-        effort = str(wm.get("effort") or "")
-        worker_label = f"solver-{worker}" if worker else ""
-
         end_ts = e["handoff_ts"] if e["handoff_ts"] is not None else (e["end_ts"] if e["end_ts"] is not None else e["ts_epoch"])
+        harness, model, effort = _resolve_historical_worker_attr(
+            worker,
+            end_ts,
+            explicit_harness=e["harness"],
+            explicit_model=e["model"],
+            explicit_effort=e["effort"],
+            pool_history=pool_history,
+            current_worker_meta=worker_meta,
+        )
+        worker_label = f"solver-{worker}" if worker else ""
         claim_ts: float | None = None
         if worker and end_ts is not None:
             candidates = [t for t in claim_events.get((worker, pid), ()) if t <= end_ts]

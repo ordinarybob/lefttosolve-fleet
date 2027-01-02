@@ -723,6 +723,77 @@ class TestSolverGraph(unittest.TestCase):
         self.assertEqual(raced_node["local"]["checks_total"], 0)
         json.dumps(res, allow_nan=False)
 
+    def test_historical_pool_log_recovery_and_explicit_attribution_stamp(self) -> None:
+        from lts_fleet import submitter
+
+        cfg = _make_cfg(self.root, github_handle="owner")
+        # Current config assigns l -> claude-code (model claude-opus-5-6, effort high); r is retired.
+        cfg.data["pools"] = [
+            {"name": "default", "harness": "codex", "model": "gpt-6.3-astra", "effort": "high", "workers": 1, "worker_names": ["a"]},
+            {"name": "claude-code", "harness": "claude-code", "model": "claude-opus-5-6", "effort": "high", "workers": 1, "worker_names": ["l"]},
+        ]
+        cfg.save()
+        cfg = FleetConfig.load(explicit_path=cfg.config_path)
+
+        logs_dir = cfg.paths.daemon_logs_dir
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        # Historical pool logs prove l ran in default (codex) and r ran in claude-code
+        log_l = logs_dir / "pool_default_l.log"
+        log_l.write_text("=== lts-fleet pool start @ 2026-12-31T08:00:00Z | cwd=ws ===\n", encoding="utf-8")
+        os.utime(log_l, (1798761600.0, 1798761600.0))  # 2027-01-01T00:00:00Z
+        log_r = logs_dir / "pool_claude-code_r.log"
+        log_r.write_text("=== lts-fleet pool start @ 2026-12-31T08:00:00Z | cwd=ws ===\n", encoding="utf-8")
+        os.utime(log_r, (1798761600.0, 1798761600.0))
+
+        # Stamped daemon record overrides pool model/effort
+        cfg.paths.daemons_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.paths.daemons_dir / "pool_default_a.json").write_text(
+            json.dumps({"effective_model": "gpt-6.3-astra-turbo", "effective_effort": "xhigh"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            submitter._worker_attribution_meta(cfg, "a"),
+            {"harness": "codex", "model": "gpt-6.3-astra-turbo", "effort": "xhigh"},
+        )
+
+        # Handoff JSONs: l (unstamped historical codex), r (unstamped retired claude-code), a (stamped antigravity surviving resize)
+        done_dir = cfg.paths.handoff_done
+        done_dir.mkdir(parents=True, exist_ok=True)
+        (done_dir / "1_1_x_solver-l_oeis-a99.R1.H1.json").write_text(
+            json.dumps({"problem": "oeis-a99.R1.H1", "worker": "solver-l", "solver": "l", "handoff_utc": "2026-12-31T12:00:00Z"}),
+            encoding="utf-8",
+        )
+        (done_dir / "2_1_x_solver-r_oeis-a99.R1.H2.json").write_text(
+            json.dumps({"problem": "oeis-a99.R1.H2", "worker": "solver-r", "solver": "r", "handoff_utc": "2026-12-31T12:00:00Z"}),
+            encoding="utf-8",
+        )
+        (done_dir / "3_1_x_solver-a_oeis-a99.R1.H3.json").write_text(
+            json.dumps({
+                "problem": "oeis-a99.R1.H3",
+                "worker": "solver-a",
+                "solver": "a",
+                "handoff_utc": "2026-12-31T12:00:00Z",
+                "harness": "antigravity",
+                "model": "gemini-4-neon",
+                "effort": "xhigh",
+            }),
+            encoding="utf-8",
+        )
+
+        with _patch_http_get_json(lambda *a, **kw: (404, None)):
+            res = solver_graph.build_problem_graph(cfg, "oeis-a99", refresh=True)
+        nodes = {n["id"]: n["local"] for n in res["nodes"] if n.get("is_local_fleet")}
+        # Reassigned l resolves to historical codex WITHOUT leaking current claude-opus-5-6 model/effort
+        self.assertEqual(nodes["oeis-a99.R1.H1"]["harness"], "codex")
+        self.assertEqual(nodes["oeis-a99.R1.H1"]["model"], "")
+        self.assertEqual(nodes["oeis-a99.R1.H1"]["effort"], "")
+        # Retired r resolves to historical claude-code (NOT generic-mcp)
+        self.assertEqual(nodes["oeis-a99.R1.H2"]["harness"], "claude-code")
+        # Explicit stamp overrides both current config and pool logs
+        self.assertEqual(nodes["oeis-a99.R1.H3"]["harness"], "antigravity")
+        self.assertEqual(nodes["oeis-a99.R1.H3"]["model"], "gemini-4-neon")
+        self.assertEqual(nodes["oeis-a99.R1.H3"]["effort"], "xhigh")
+
 
 if __name__ == "__main__":
     unittest.main()

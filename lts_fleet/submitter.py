@@ -1064,6 +1064,67 @@ def read_submitter_heartbeats(cfg: FleetConfig) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _extract_meta_attr(meta: dict[str, Any] | None) -> dict[str, str]:
+    if not isinstance(meta, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key in ("harness", "model", "effort"):
+        val = meta.get(key)
+        if isinstance(val, str):
+            clean = val.strip()
+            if clean and clean.lower() != "unknown":
+                out[key] = clean.lower() if key in ("harness", "effort") else clean
+    return out
+
+
+def _worker_attribution_meta(cfg: FleetConfig, worker: str) -> dict[str, str]:
+    """Resolve current `(harness, model, effort)` for a solver worker to stamp on handoff/events."""
+    w = normalize_worker_id(str(worker or "").removeprefix("solver-"), allow_empty=True)
+    if not w:
+        return {}
+    out: dict[str, str] = {}
+    pool_name = ""
+    for pool in cfg.pools or ():
+        if not isinstance(pool, dict):
+            continue
+        w_names = [
+            normalize_worker_id(str(wn or "").removeprefix("solver-"), allow_empty=True)
+            for wn in (pool.get("worker_names") or ())
+        ]
+        if w not in w_names:
+            continue
+        pool_name = str(pool.get("name") or "default").strip().lower() or "default"
+        h = str(pool.get("harness") or "").strip().lower()
+        m = str(pool.get("model") or "").strip()
+        e = str(pool.get("effort") or "").strip().lower()
+        if h:
+            out["harness"] = h
+        if m:
+            out["model"] = m
+        if e:
+            out["effort"] = e
+        break
+    if pool_name:
+        rec_path = cfg.paths.daemons_dir / f"pool_{pool_name}_{w}.json"
+        if rec_path.is_file() and not is_link_or_junction(rec_path):
+            try:
+                rec = json.loads(rec_path.read_text(encoding="utf-8-sig", errors="strict"))
+                if isinstance(rec, dict):
+                    for mkey in ("effective_model", "detected_model", "model"):
+                        mv = str(rec.get(mkey) or "").strip()
+                        if mv:
+                            out["model"] = mv
+                            break
+                    for ekey in ("effective_effort", "detected_effort", "effort"):
+                        ev = str(rec.get(ekey) or "").strip().lower()
+                        if ev:
+                            out["effort"] = ev
+                            break
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+                pass
+    return out
+
+
 def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_shorter: bool = False) -> int:
     """Instant (<1s) non-blocking proof handoff to the background submitter daemon."""
     cfg.paths.ensure_runtime_dirs()
@@ -1143,6 +1204,7 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
         if lease_file.is_file():
             lease_uuid = _sanitize_lease_token(lease_file.read_text(encoding="utf-8", errors="replace"))
 
+        attr_meta = _worker_attribution_meta(cfg, w)
         meta = {
             "bundle_type": "single",
             "problem": pid,
@@ -1154,6 +1216,7 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
             "lease": lease_uuid,
             "allow_shorter": bool(allow_shorter),
             "proof_stage": dst_stage.name,  # Relative filename (portable across Windows/WSL2!)
+            **attr_meta,
         }
         atomic_write_text(final_json, json.dumps(meta, indent=2) + "\n")
         handoff_committed = True
@@ -1176,7 +1239,7 @@ def handoff_proof(cfg: FleetConfig, worker: str, problem_id: str, *, allow_short
     else:
         daemon_status = "daemon=offline (start `lts-fleet submitter`)"
 
-    log_event(cfg, w, "handoff", problem=pid, sha256=sha[:12], bytes=meta["proof_bytes"])
+    log_event(cfg, w, "handoff", problem=pid, sha256=sha[:12], bytes=meta["proof_bytes"], **attr_meta)
     _try_resolve_rescue(cfg, pid, status="solved", worker=w)
     print(f"HANDED_OFF: {pid} (sha256={sha[:12]}..., {meta['proof_bytes']} B) -> submitter [{daemon_status}]")
     print("Move immediately to your next target!")
@@ -6274,6 +6337,7 @@ def _process_atomic_multi_bundle(
             except OSError:
                 pass
         _record_done_index_many(cfg, item_ids)
+        _atomic_ok_attr = _extract_meta_attr(meta) or _worker_attribution_meta(cfg, solver_w)
         _append_result(
             cfg,
             {
@@ -6283,6 +6347,7 @@ def _process_atomic_multi_bundle(
                 "worker": worker_tag,
                 "items": item_ids,
                 "cache_hits": cache_hits,
+                **_atomic_ok_attr,
             },
         )
         _ok_items_text = [(p, k, fb.decode("utf-8", errors="replace")) for p, k, _d, _l, fb in validated_items]
@@ -6302,6 +6367,7 @@ def _process_atomic_multi_bundle(
             items=item_ids,
             cache_hits=cache_hits,
             **_ok_red_meta,
+            **_atomic_ok_attr,
         )
         for pid in item_ids:
             _try_resolve_rescue(cfg, pid, status="solved", worker=solver_w)
@@ -8617,11 +8683,12 @@ def run_submitter_daemon(
                                             replace_with_retry(claimed_json, cfg.paths.handoff_done / orig_name)
                                             _unlink_with_retry(stage_lean, fallback_empty=False)
                                             _record_done_index(cfg, prob)
+                                            _single_ok_attr = _extract_meta_attr(meta) or _worker_attribution_meta(cfg, solver_w)
                                             _append_result(
                                                 cfg,
-                                                {"ts": utc_now_iso(), "event": "submit_ok", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "sha256": meta.get("sha256"), "elapsed_s": vres.elapsed_sec},
+                                                {"ts": utc_now_iso(), "event": "submit_ok", "submitter": safe_sub, "problem": prob, "worker": worker_tag, "sha256": meta.get("sha256"), "elapsed_s": vres.elapsed_sec, **_single_ok_attr},
                                             )
-                                            log_event(cfg, worker_tag, "submit_ok", touch_hb=False, problem=prob, elapsed_sec=vres.elapsed_sec)
+                                            log_event(cfg, worker_tag, "submit_ok", touch_hb=False, problem=prob, elapsed_sec=vres.elapsed_sec, **_single_ok_attr)
                                             _try_resolve_rescue(cfg, prob, status="solved", worker=solver_w)
                                             last_queue_activity = time.monotonic()
                                         elif proof_raced_re.search(vres.output):
@@ -9592,6 +9659,7 @@ def run_atomic_submit(
                 }
             )
 
+        attr_meta = _worker_attribution_meta(cfg, w)
         meta: dict[str, Any] = {
             "bundle_type": "atomic_multi",
             "problem": resolved[0][0],
@@ -9600,6 +9668,7 @@ def run_atomic_submit(
             "solver": w,
             "handoff_utc": utc_now_iso(),
             "items": bundle_items,
+            **attr_meta,
         }
         if declared_by_rid:
             meta["declared_hyps"] = declared_by_rid
@@ -9641,7 +9710,7 @@ def run_atomic_submit(
         _ho_red_meta["is_unclosed_partial"] = bool(unclosed_reds)
         if unclosed_reds:
             _ho_red_meta["unclosed_reductions"] = {rid: missing for rid, missing in unclosed_reds}
-    log_event(cfg, w, "atomic_handoff", count=len(resolved), items=item_ids, **_ho_red_meta)
+    log_event(cfg, w, "atomic_handoff", count=len(resolved), items=item_ids, **_ho_red_meta, **attr_meta)
     print(f"ATOMIC_HANDED_OFF: {len(resolved)} ordered item(s) -> submitter daemon ({final_json.name})")
     print("Move immediately to your next target!")
     return 0
