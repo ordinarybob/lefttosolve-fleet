@@ -96,6 +96,7 @@ from .lean_ops import (
     _module_to_rel_path,
     check_max_proof_bytes,
     checkout_sync_lock_path,
+    correction_ancestor_ids,
     index_track_upstream_statement,
     lean_mod_name,
     prerequisite_chain,
@@ -2300,6 +2301,11 @@ def _collect_item_prereq_hashes(
             lean_texts.append(stmt.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             pass
+
+    for anc_id in correction_ancestor_ids(root_id):
+        anc_stmt = oma_dir / "statements" / f"{anc_id}.lean"
+        if anc_stmt.is_file():
+            _hash_if_file(f"statements/{anc_id}.lean", anc_stmt)
 
     for rid in reds:
         if rid == pid:

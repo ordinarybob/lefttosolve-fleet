@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -81,6 +82,7 @@ from .lean_syntax import (
 from .resources import (
     CompileSlotGate,
     compute_budget,
+    hidden_subprocess_kwargs,
     host_boot_id,
     lock_owner_is_alive,
     process_start_id,
@@ -507,6 +509,79 @@ def _record_companion_404(cfg: FleetConfig, url: str) -> None:
 
 def _load_catalog_entry(oma_dir: Path, root_id: str) -> dict | None:
     return load_catalog_index(oma_dir).get(root_id)
+
+
+_CORRECTION_ID_RE = re.compile(r"^(.+)-c([2-9]|[1-9]\d)$")
+
+
+def correction_ancestor_ids(problem_id: str) -> list[str]:
+    """Return ordered ancestor statement IDs for a `-c<k>` (`k >= 2`) correction edition."""
+    pid = validate_problem_id(problem_id)
+    m = _CORRECTION_ID_RE.fullmatch(pid)
+    if not m:
+        return []
+    base = m.group(1)
+    k = int(m.group(2))
+    out: list[str] = [validate_problem_id(base)]
+    for idx in range(2, k):
+        out.append(validate_problem_id(f"{base}-c{idx}"))
+    return out
+
+
+def read_oma_git_blob(
+    oma_dir: Path,
+    rel_posix: str,
+    *,
+    git_bin: str = "git",
+    fallback_dirs: list[Path] | None = None,
+) -> bytes | None:
+    """Read a non-empty OMA file from disk or git (`upstream/main`, `origin/main`, `main`)."""
+    rel = str(rel_posix or "").replace("\\", "/").strip()
+    if (
+        not rel
+        or rel.startswith("/")
+        or ".." in rel.split("/")
+        or any(ord(c) < 32 or ord(c) == 127 for c in rel)
+    ):
+        return None
+    repos: list[Path] = []
+    seen: set[str] = set()
+    for cand in [oma_dir, *(fallback_dirs or [])]:
+        if cand is None:
+            continue
+        p = Path(cand)
+        key = os.path.normcase(os.path.abspath(str(p)))
+        if key in seen:
+            continue
+        seen.add(key)
+        if not is_link_or_junction(p) and p.is_dir():
+            repos.append(p)
+    for repo in repos:
+        try:
+            fp = ensure_contained_path(repo / rel, repo, allow_missing=False, require_file=True)
+            if not is_link_or_junction(fp):
+                raw = fp.read_bytes()
+                if raw:
+                    return raw
+        except (ValueError, OSError):
+            continue
+    for repo in repos:
+        if not (repo / ".git").exists():
+            continue
+        for ref in ("upstream/main", "origin/main", "main"):
+            try:
+                proc = subprocess.run(
+                    [git_bin, "-C", str(repo), "show", f"{ref}:{rel}"],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                    **hidden_subprocess_kwargs(),
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode == 0 and proc.stdout:
+                return proc.stdout
+    return None
 
 
 def prerequisite_chain(target_id: str) -> tuple[str, list[str]]:
@@ -1864,8 +1939,8 @@ def run_upstream_lint(
         rel = target_file.resolve().as_posix()
 
     env = build_clean_subprocess_env(os.environ)
+    git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
     if lint_base is None:
-        git_bin = cfg.tool_bin("git_bin", ("git",)) or "git"
         resolved_base = _resolve_lint_base_cached(cfg.paths.oma_root, git_bin) or _resolve_lint_base_cached(
             oma_dir, git_bin
         )
@@ -1874,12 +1949,52 @@ def run_upstream_lint(
     if resolved_base:
         env["OMA_LINT_BASE"] = resolved_base
 
-    args = [sys.executable, "-I", "-X", "utf8", str(lint_py), rel, str(cat_json)]
-    proc = run_managed_subprocess(args, cwd=oma_dir, env=env, timeout=120)
-    out = (proc.stdout + "\n" + proc.stderr).strip()
-    if proc.timed_out:
-        return 124, f"LINT_TIMEOUT: tools/lint.py exceeded 120s\n{out}".strip()
-    return proc.returncode, out
+    # upstream tools/lint.py checks Path("statements/<parent>.lean").is_file() on disk
+    # rather than git; materialize missing -c<k> ancestor statements temporarily.
+    temp_created: list[Path] = []
+    try:
+        try:
+            root_id, _ = prerequisite_chain(target_file.stem)
+            ancestors = correction_ancestor_ids(root_id)
+        except ValueError:
+            ancestors = []
+        for anc_id in ancestors:
+            rel_anc = f"statements/{anc_id}.lean"
+            try:
+                anc_path = ensure_contained_path(oma_dir / rel_anc, oma_dir / "statements", allow_missing=True)
+            except ValueError:
+                continue
+            if is_link_or_junction(anc_path.parent) or is_link_or_junction(anc_path):
+                continue
+            try:
+                if anc_path.is_file() and anc_path.stat().st_size > 0:
+                    continue
+            except OSError:
+                continue
+            raw_anc = read_oma_git_blob(
+                oma_dir,
+                rel_anc,
+                git_bin=git_bin,
+                fallback_dirs=[cfg.paths.oma_root],
+            )
+            if raw_anc:
+                anc_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(anc_path, raw_anc)
+                temp_created.append(anc_path)
+
+        args = [sys.executable, "-I", "-X", "utf8", str(lint_py), rel, str(cat_json)]
+        proc = run_managed_subprocess(args, cwd=oma_dir, env=env, timeout=120)
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        if proc.timed_out:
+            return 124, f"LINT_TIMEOUT: tools/lint.py exceeded 120s\n{out}".strip()
+        return proc.returncode, out
+    finally:
+        for tp in temp_created:
+            try:
+                if not is_link_or_junction(tp):
+                    tp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _candidate_oma_dirs(oma_dir: Path, cfg: FleetConfig | None = None) -> list[Path]:

@@ -1776,7 +1776,7 @@ def _collect_verify_prereqs(
                 queue.append(raw.decode("utf-8", errors="replace"))
 
     # Also carry statement/reduction source files from oma_dir when present
-    from ..lean_ops import prerequisite_chain
+    from ..lean_ops import correction_ancestor_ids, prerequisite_chain, read_oma_git_blob
 
     try:
         root_id, reds = prerequisite_chain(proof_path.stem)
@@ -1796,6 +1796,27 @@ def _collect_verify_prereqs(
             raw = _safe_read_contained(oma_resolved / rel_oma, oma_resolved, require_nonempty=True)
             if raw is not None:
                 out_map[f"oma:{rel_oma}"] = raw
+
+        # Carry correction ancestor statements (-c<k> requires statements/<parent>.lean on disk for lint.py)
+        anc_fallbacks: list[Path] = []
+        if oma_resolved.parent.parent.name == "workers":
+            root_oma = oma_resolved.parent.parent.parent / "open-math-agents"
+            if root_oma.is_dir() and not is_link_or_junction(root_oma):
+                anc_fallbacks.append(root_oma)
+        for anc_id in correction_ancestor_ids(root_id):
+            rel_anc = f"statements/{anc_id}.lean"
+            try:
+                _validate_oma_write_rel(rel_anc)
+            except ValueError:
+                continue
+            raw = _safe_read_contained(oma_resolved / rel_anc, oma_resolved, require_nonempty=True)
+            if raw is None:
+                git_raw = read_oma_git_blob(oma_resolved, rel_anc, fallback_dirs=anc_fallbacks)
+                if git_raw is not None and total_bytes + len(git_raw) <= cap_bytes:
+                    total_bytes += len(git_raw)
+                    raw = git_raw
+            if raw is not None:
+                out_map[f"oma:{rel_anc}"] = raw
 
     ordered_rels = order_prereq_rels(out_map)
     return [{"rel": rel, "b64": base64.b64encode(out_map[rel]).decode("ascii")} for rel in ordered_rels]

@@ -1864,6 +1864,62 @@ class Step4bSolverPipelineRegressions(_FleetTestBase):
         self.assertFalse(b_json.exists())
         self.assertTrue(a_json.is_file())
 
+    def test_correction_ancestor_statements_materialized_for_lint_and_remote_verify(self) -> None:
+        import base64
+        from lts_fleet.backends import _collect_verify_prereqs
+        from lts_fleet.lean_ops import correction_ancestor_ids, run_upstream_lint
+
+        self.assertEqual(correction_ancestor_ids("oeis-a347708"), [])
+        self.assertEqual(correction_ancestor_ids("oeis-a347708-c1"), [])
+        self.assertEqual(correction_ancestor_ids("oeis-a347708-c2"), ["oeis-a347708"])
+        self.assertEqual(correction_ancestor_ids("oeis-a347708-c3"), ["oeis-a347708", "oeis-a347708-c2"])
+
+        repo = self.ws / "sparse_oma"
+        (repo / "statements").mkdir(parents=True)
+        (repo / "proofs").mkdir(parents=True)
+        (repo / "tools").mkdir(parents=True)
+        (repo / "data").mkdir(parents=True)
+        fc = self.ws / "sparse_fc"
+        fc.mkdir(parents=True)
+
+        parent_txt = "theorem orig : True := trivial\n"
+        parent_p = repo / "statements" / "oeis-a347708.lean"
+        parent_p.write_text(parent_txt, encoding="utf-8", newline="\n")
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "add", "statements/oeis-a347708.lean"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "add parent"], check=True, capture_output=True)
+
+        # Simulate sparse checkout: parent exists only in git main, absent from disk
+        parent_p.unlink()
+        self.assertFalse(parent_p.exists())
+
+        child_txt = "-- corrects: oeis-a347708\ntheorem fixed : True := trivial\n"
+        child_p = repo / "statements" / "oeis-a347708-c2.lean"
+        child_p.write_text(child_txt, encoding="utf-8", newline="\n")
+        proof_p = repo / "proofs" / "oeis-a347708-c2.lean"
+        proof_p.write_text("theorem OMA.solution : True := trivial\n", encoding="utf-8", newline="\n")
+
+        # 1. _collect_verify_prereqs fetches missing parent from git main
+        prereqs = _collect_verify_prereqs(repo, fc, proof_p)
+        by_rel = {p["rel"]: base64.b64decode(p["b64"]).decode("utf-8") for p in prereqs}
+        self.assertEqual(by_rel.get("oma:statements/oeis-a347708-c2.lean"), child_txt)
+        self.assertEqual(by_rel.get("oma:statements/oeis-a347708.lean"), parent_txt)
+
+        # 2. run_upstream_lint temporarily materializes parent and removes it afterward
+        (repo / "data" / "catalog.json").write_text("{}", encoding="utf-8")
+        (repo / "tools" / "lint.py").write_text(
+            "import pathlib, sys\n"
+            "assert pathlib.Path('statements/oeis-a347708.lean').is_file(), 'missing parent'\n"
+            "print('ok')\n",
+            encoding="utf-8",
+        )
+        rc, out = run_upstream_lint(self.cfg, repo, proof_p, lint_base="")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ok", out)
+        self.assertFalse(parent_p.exists(), "temporary ancestor statement should be cleaned up after lint")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -948,7 +948,45 @@ class LocalBackend:
                             backend_name=self.name,
                         )
                     verdict_p.unlink(missing_ok=True)
+                temp_anc_created: list[Path] = []
                 try:
+                    from .config import atomic_write_bytes
+                    from .lean_ops import correction_ancestor_ids, prerequisite_chain, read_oma_git_blob
+
+                    try:
+                        root_id, _ = prerequisite_chain(req.problem_id)
+                        ancestors = correction_ancestor_ids(root_id)
+                    except ValueError:
+                        ancestors = []
+                    git_bin = self.cfg.tool_bin("git_bin", ("git",)) or "git"
+                    for anc_id in ancestors:
+                        rel_anc = f"statements/{anc_id}.lean"
+                        try:
+                            anc_path = ensure_contained_path(
+                                req.oma_dir / rel_anc,
+                                req.oma_dir / "statements",
+                                allow_missing=True,
+                            )
+                        except ValueError:
+                            continue
+                        if is_link_or_junction(anc_path.parent) or is_link_or_junction(anc_path):
+                            continue
+                        try:
+                            if anc_path.is_file() and anc_path.stat().st_size > 0:
+                                continue
+                        except OSError:
+                            continue
+                        raw_anc = read_oma_git_blob(
+                            req.oma_dir,
+                            rel_anc,
+                            git_bin=git_bin,
+                            fallback_dirs=[self.cfg.paths.oma_root],
+                        )
+                        if raw_anc:
+                            anc_path.parent.mkdir(parents=True, exist_ok=True)
+                            atomic_write_bytes(anc_path, raw_anc)
+                            temp_anc_created.append(anc_path)
+
                     proc = run_managed_subprocess(
                         [bash, str(oma_sh), action, req.problem_id],
                         cwd=req.oma_dir,
@@ -967,6 +1005,12 @@ class LocalBackend:
                             rc = 2
                             out = f"{v_err}\n{out}".strip()
                 finally:
+                    for tp in temp_anc_created:
+                        try:
+                            if not is_link_or_junction(tp):
+                                tp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     if not req.check_only:
                         normalize_batch_tsv_crlf(batch_dir)
             finally:
