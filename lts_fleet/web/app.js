@@ -196,6 +196,7 @@
   let bootstrapInFlight = false;
   let pollActiveCount = 0;
   let lastTabPromptsPromise = null;
+  let _sgPreloaded = false;
   let hideHelpPopoverFn = () => {};
   let isHelpPopoverOpenFn = () => false;
   const railRenderSigs = { overseer: "", solver: "" };
@@ -2434,6 +2435,13 @@
     if (ghCard) ghCard.innerHTML = "";
     setWizardStep(1, { force: true });
     clearFieldErrors();
+    _sgPreloaded = false;
+    if (
+      window.LtsSolverGraph &&
+      typeof window.LtsSolverGraph.resetWorkspaceState === "function"
+    ) {
+      window.LtsSolverGraph.resetWorkspaceState();
+    }
   }
 
   // ---------- Tabs ----------
@@ -2447,6 +2455,7 @@
       : state.bootInitialized !== false;
     const wide = state.activeTab === "overview" && isInit;
     mainEl.classList.toggle("main-wide-overview", wide);
+    mainEl.classList.toggle("main-wide-graph", state.activeTab === "solver-graph" && isInit);
     if (wide && typeof requestAnimationFrame === "function") {
       requestAnimationFrame(() => syncAllRailGeometry());
     }
@@ -2462,6 +2471,11 @@
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tab === tab);
     });
+    const sgBtn = $("btn-topbar-solver-graph");
+    if (sgBtn) {
+      sgBtn.classList.toggle("is-active", tab === "solver-graph");
+      sgBtn.setAttribute("aria-pressed", tab === "solver-graph" ? "true" : "false");
+    }
     document.querySelectorAll(".tab-panel").forEach((panel) => {
       const isActivePanel = panel.id === `panel-${tab}`;
       panel.classList.toggle("active", isActivePanel);
@@ -2485,6 +2499,15 @@
     }
     if (tab === "settings") loadSettings(false);
     if (tab === "armada") refreshArmadaTab();
+    if (
+      tab === "solver-graph" &&
+      window.LtsSolverGraph &&
+      typeof window.LtsSolverGraph.loadIndex === "function"
+    ) {
+      Promise.resolve(
+        window.LtsSolverGraph.loadIndex({ silent: false, autoSelect: true })
+      ).catch(() => {});
+    }
   }
 
   // ---------- Polling & Overview ----------
@@ -3436,6 +3459,22 @@
     toggleHidden("ov-uninit-hero", isInit);
     toggleHidden("ov-live-content", !isInit);
     syncOverviewWideLayout();
+    toggleHidden("topbar-solver-graph-wrap", !isInit);
+    if (isInit && !_sgPreloaded) {
+      _sgPreloaded = true;
+      if (
+        window.LtsSolverGraph &&
+        typeof window.LtsSolverGraph.loadIndex === "function"
+      ) {
+        try {
+          Promise.resolve(
+            window.LtsSolverGraph.loadIndex({ silent: true, autoSelect: false })
+          ).catch(() => {});
+        } catch (_e) {
+          // Ignore lazy preload errors
+        }
+      }
+    }
     toggleHidden("settings-uninit-banner", Boolean(data.has_config));
     toggleHidden("overview-paused-banner", !isPaused);
     const clearProjPauseBtn = $("btn-banner-clear-project-pause");
@@ -18465,6 +18504,30 @@
 
   // ---------- Event Wiring ----------
 
+  function initSolverGraphBridge() {
+    if (
+      window.LtsSolverGraph &&
+      typeof window.LtsSolverGraph.init === "function"
+    ) {
+      window.LtsSolverGraph.init({
+        api,
+        esc,
+        fmtNumber,
+        fmtSec,
+        harnessLabel,
+        switchTab,
+        getActiveTab: () => state.activeTab,
+        showToast: toast,
+      });
+    }
+    const sgBtn = $("btn-topbar-solver-graph");
+    if (sgBtn) {
+      sgBtn.addEventListener("click", () => {
+        switchTab(state.activeTab === "solver-graph" ? "overview" : "solver-graph");
+      });
+    }
+  }
+
   function bindEvents() {
     const themeBtn = $("btn-theme-toggle");
     if (themeBtn) themeBtn.addEventListener("click", toggleTheme);
@@ -18698,6 +18761,7 @@
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
+    initSolverGraphBridge();
 
     // Quit always stops the entire fleet and exits.
     const quitBtn = $("btn-quit-gui");
@@ -18868,6 +18932,26 @@
             await loadSettings(true, { discardDirty: true });
           } else if (state.activeTab === "armada") {
             await refreshArmadaTab();
+          } else if (state.activeTab === "solver-graph" && window.LtsSolverGraph) {
+            const sg = window.LtsSolverGraph;
+            const prevState =
+              typeof sg.getState === "function" ? sg.getState() : null;
+            const prevRootId =
+              prevState && prevState.currentRootId ? prevState.currentRootId : "";
+            if (typeof sg.loadIndex === "function") {
+              await sg.loadIndex({ silent: false, autoSelect: !prevRootId });
+            }
+            const curState =
+              typeof sg.getState === "function" ? sg.getState() : null;
+            const rootId =
+              curState && curState.currentRootId ? curState.currentRootId : prevRootId;
+            if (prevRootId && rootId) {
+              if (typeof sg.loadProblem === "function") {
+                await sg.loadProblem(rootId, { refresh: true });
+              } else if (typeof sg.selectProblem === "function") {
+                await sg.selectProblem(rootId, { refresh: true });
+              }
+            }
           }
         } finally {
           refreshBtn.disabled = false;

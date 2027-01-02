@@ -715,6 +715,7 @@ def http_get_text(
     *,
     respect_backoff: bool = False,
     record_backoff: bool = True,
+    allow_redirects: bool = True,
 ) -> tuple[int, str]:
     """Fetch URL using curl (avoids Cloudflare 403 on urllib) with strict UTF-8 decoding and backoff tracking."""
     _HTTP_TLS.local_backoff = False
@@ -726,10 +727,12 @@ def http_get_text(
     m_upper = method.upper()
     curl = _curl_bin(cfg)
     if curl:
-        cmd = [curl, "-sS", "--max-time", str(timeout), "-w", "\n%{http_code}"]
-        if m_upper == "GET":
+        cmd = [curl, "-sS", "--globoff", "--max-time", str(timeout), "-w", "\n%{http_code}"]
+        if m_upper == "GET" and allow_redirects:
             cmd.append("-L")
-        else:
+            if url.lower().startswith("https://"):
+                cmd.extend(["--proto-redir", "=https"])
+        elif m_upper != "GET":
             cmd.extend(["-X", m_upper])
         # Capture headers cleanly when checking rate limits via stderr dump
         cmd.extend(["-D", "-"])
@@ -778,7 +781,14 @@ def http_get_text(
         headers={"User-Agent": _USER_AGENT},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if allow_redirects:
+            resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+        else:
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+            resp_ctx = urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout)
+        with resp_ctx as resp:
             if record_backoff:
                 _clear_timeout_streak(cfg, url)
             return int(resp.status), resp.read().decode("utf-8", errors="replace")
@@ -813,8 +823,15 @@ def http_get_json(
     cfg: FleetConfig | None = None,
     *,
     respect_backoff: bool = False,
+    allow_redirects: bool = True,
 ) -> tuple[int, Any]:
-    code, body = http_get_text(url, timeout=timeout, cfg=cfg, respect_backoff=respect_backoff)
+    code, body = http_get_text(
+        url,
+        timeout=timeout,
+        cfg=cfg,
+        respect_backoff=respect_backoff,
+        allow_redirects=allow_redirects,
+    )
     if code == 200 and body.strip():
         try:
             return code, _loads_strict_json(body)

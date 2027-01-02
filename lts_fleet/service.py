@@ -7642,6 +7642,39 @@ class FleetService:
                 waves = WaveMergeWatcher(store).list_waves(root_id=root_id, stage=stage)
         return {"ok": True, "waves": waves}
 
+    def get_solver_graph_index(self, *, expected_workspace: str = "") -> dict[str, Any]:
+        """Return the worked-problem index for the Solver Graph view."""
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = self.load_config(allow_corrupt=True)
+            if not cfg.config_path.is_file():
+                return {
+                    "ok": True,
+                    "generated_epoch": time.time(),
+                    "github_handle": "",
+                    "total_problems": 0,
+                    "categories": [],
+                    "problems": [],
+                }
+        from . import solver_graph
+
+        return solver_graph.build_worked_problem_index(cfg)
+
+    def get_solver_graph_problem(
+        self,
+        root_id: str,
+        *,
+        refresh: bool = False,
+        expected_workspace: str = "",
+    ) -> dict[str, Any]:
+        """Return the subproblem tree and status graph for a single worked problem."""
+        with self._lock:
+            self._assert_workspace_locked(expected_workspace or None)
+            cfg = self.load_config(allow_corrupt=True)
+        from . import solver_graph
+
+        return solver_graph.build_problem_graph(cfg, root_id, refresh=refresh)
+
     def cargo_pack_settings_update(
         self,
         patch: dict[str, Any],

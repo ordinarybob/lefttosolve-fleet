@@ -124,6 +124,7 @@ _WEB_DIR = Path(__file__).resolve().parent / "web"
 _STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "app.css": ("app.css", "text/css; charset=utf-8"),
     "app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "solver_graph.js": ("solver_graph.js", "application/javascript; charset=utf-8"),
     "favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 _CSP_HEADER = (
@@ -200,6 +201,8 @@ _API_ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/armada/nodes/drain": ("POST",),
     "/api/armada/findings": ("GET",),
     "/api/armada/waves": ("GET",),
+    "/api/solver-graph/index": ("GET",),
+    "/api/solver-graph/problem": ("GET",),
     "/api/shutdown": ("POST",),
 }
 _WORKSPACE_CHECK_EXEMPT_POSTS = frozenset(
@@ -2671,6 +2674,34 @@ class _FleetGuiHandler(BaseHTTPRequestHandler):
                         )
                     ),
                 )
+                return
+            if path == "/api/solver-graph/index":
+                ws_hdr = self._decode_workspace_header()
+                self._send_json(
+                    HTTPStatus.OK,
+                    _sanitize_error_fields(_ws_call(svc, "get_solver_graph_index", ws_hdr)),
+                )
+                return
+            if path == "/api/solver-graph/problem":
+                ws_hdr = self._decode_workspace_header()
+                root = (qs.get("root") or [""])[0].strip()
+                refresh_raw = (qs.get("refresh") or ["0"])[0].strip().lower()
+                refresh = refresh_raw in ("1", "true", "yes")
+                if not root:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "Missing root query parameter."},
+                    )
+                    return
+                try:
+                    res = _ws_call(svc, "get_solver_graph_problem", ws_hdr, root_id=root, refresh=refresh)
+                except ValueError as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": sanitize_error_for_client(exc)},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, _sanitize_error_fields(res))
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown API endpoint: {path}"})
         except ConflictError as exc:
