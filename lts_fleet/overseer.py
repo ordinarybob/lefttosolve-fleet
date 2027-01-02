@@ -1781,6 +1781,18 @@ def _find_unclosed_own_step_ids(
     return unclosed_ids
 
 
+def _worker_to_harness_map(cfg: FleetConfig) -> dict[str, str]:
+    """Map normalized configured worker IDs to their lowercase harness key."""
+    mapping: dict[str, str] = {}
+    for pool in cfg.pools:
+        hk = str(pool.get("harness") or "generic-mcp").strip().lower() or "generic-mcp"
+        for wn in pool.get("worker_names", []) or []:
+            wn_norm = normalize_worker_id(str(wn), allow_empty=True)
+            if wn_norm:
+                mapping[wn_norm] = hk
+    return mapping
+
+
 def compute_verified_solves_per_hour(
     cfg: FleetConfig,
     *,
@@ -1968,6 +1980,78 @@ def compute_verified_solves_per_hour(
             "workers": p_workers,
         }
 
+    # Per-harness counts & active hours (aggregating pools that share a harness)
+    by_harness_workers: dict[str, list[str]] = {}
+    for pool in cfg.pools:
+        hk = str(pool.get("harness") or "generic-mcp").strip().lower() or "generic-mcp"
+        bucket = by_harness_workers.setdefault(hk, [])
+        seen_bw = set(bucket)
+        for wn in pool.get("worker_names", []) or []:
+            wn_norm = normalize_worker_id(str(wn), allow_empty=True)
+            if wn_norm and wn_norm not in seen_bw:
+                bucket.append(wn_norm)
+                seen_bw.add(wn_norm)
+    by_harness: dict[str, dict[str, Any]] = {}
+    for hk, h_workers in by_harness_workers.items():
+        h_set = set(h_workers)
+        h_solves = [s for s in solves if s.get("worker") in h_set]
+        h_closing = [s for s in closing_solves if s.get("worker") in h_set]
+        h_unclosed = [s for s in unclosed_solves if s.get("worker") in h_set]
+        h_queued = [s for s in queued_closing if s.get("worker") in h_set]
+        h_direct_roots = sum(1 for s in h_closing if _is_direct_root_solve(s))
+        h_counts: dict[str, int] = {}
+        h_closing_counts: dict[str, int] = {}
+        h_unclosed_counts: dict[str, int] = {}
+        h_queued_counts: dict[str, int] = {}
+        h_rates: dict[str, float] = {}
+        h_closing_rates: dict[str, float] = {}
+        h_queued_rates: dict[str, float] = {}
+        h_eff_rates: dict[str, float] = {}
+        for label, w_sec in windows:
+            win_start = now - w_sec
+            cnt = sum(1 for s in h_solves if float(s["ts_epoch"]) >= win_start)
+            cl_cnt = sum(1 for s in h_closing if float(s["ts_epoch"]) >= win_start)
+            un_cnt = sum(1 for s in h_unclosed if float(s["ts_epoch"]) >= win_start)
+            q_cnt = sum(1 for s in h_queued if float(s["ts_epoch"]) >= win_start)
+            if h_workers:
+                avg_act_sec = sum(worker_active_secs.get(w, {}).get(label, w_sec) for w in h_workers) / len(h_workers)
+            else:
+                avg_act_sec = max(0.0, w_sec - _overlap_seconds(fleet_halts, win_start, now))
+            h_counts[label] = cnt
+            h_closing_counts[label] = cl_cnt
+            h_unclosed_counts[label] = un_cnt
+            h_queued_counts[label] = q_cnt
+            h_rates[label] = _rate_for_window(cnt, avg_act_sec, w_sec)
+            h_closing_rates[label] = _rate_for_window(cl_cnt, avg_act_sec, w_sec)
+            h_queued_rates[label] = _rate_for_window(q_cnt, avg_act_sec, w_sec)
+            h_eff_rates[label] = _rate_for_window(cl_cnt + q_cnt, avg_act_sec, w_sec)
+        by_harness[hk] = {
+            "1h": h_rates["1h"],
+            "4h": h_rates["4h"],
+            "24h": h_rates["24h"],
+            "total": len(h_solves),
+            "counts": h_counts,
+            "closing_1h": h_closing_rates["1h"],
+            "closing_4h": h_closing_rates["4h"],
+            "closing_24h": h_closing_rates["24h"],
+            "closing_total": len(h_closing),
+            "direct_roots_total": h_direct_roots,
+            "closed_steps_total": len(h_closing) - h_direct_roots,
+            "closing_counts": h_closing_counts,
+            "queued_verified_total": len(h_queued),
+            "queued_verified_counts": h_queued_counts,
+            "queued_verified_1h": h_queued_rates["1h"],
+            "queued_verified_4h": h_queued_rates["4h"],
+            "queued_verified_24h": h_queued_rates["24h"],
+            "effective_closing_total": len(h_closing) + len(h_queued),
+            "effective_closing_1h": h_eff_rates["1h"],
+            "effective_closing_4h": h_eff_rates["4h"],
+            "effective_closing_24h": h_eff_rates["24h"],
+            "unclosed_partial_total": len(h_unclosed),
+            "unclosed_partial_counts": h_unclosed_counts,
+            "workers": h_workers,
+        }
+
     return {
         "metric": "verified_solves_per_hour",
         "fleet": {
@@ -2005,6 +2089,7 @@ def compute_verified_solves_per_hour(
         },
         "by_worker": by_worker,
         "by_pool": by_pool,
+        "by_harness": by_harness,
     }
 
 
@@ -2521,8 +2606,16 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
     `handoff.done_proofs` (aliased as `handoff.done_queued_proofs`) counts queued proof
     records under `handoff/done/`, not verified `site.tsv`/`sent.tsv` receipts.
     """
-    counts: dict[str, int] = {}
+    counts: dict[str, Any] = {}
     done_proofs = 0
+    w_to_h = _worker_to_harness_map(cfg)
+    by_harness_ho: dict[str, dict[str, int]] = {}
+    for pool in cfg.pools:
+        hk = str(pool.get("harness") or "generic-mcp").strip().lower() or "generic-mcp"
+        by_harness_ho.setdefault(
+            hk,
+            {"done": 0, "done_proofs": 0, "pending": 0, "processing": 0, "raced": 0, "failed": 0},
+        )
     now = time.time()
     oldest_pending_sec = 0.0
     oldest_actionable_pending_sec = 0.0
@@ -2571,6 +2664,13 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
                     if _is_link_or_junction(p):
                         continue
                     n += 1
+                    m_hw = re.search(r"_solver-([A-Za-z0-9-]+)_", p.name)
+                    hk_ho = ""
+                    if m_hw:
+                        wn_ho = normalize_worker_id(m_hw.group(1), allow_empty=True)
+                        hk_ho = w_to_h.get(wn_ho, "")
+                        if hk_ho:
+                            by_harness_ho[hk_ho][name] += 1
                     if name == "done":
                         ckey = os.path.normcase(str(p))
                         seen_done_keys.add(ckey)
@@ -2591,6 +2691,8 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
                                 with _CACHE_LOCK:
                                     _cache_put(_DONE_PROOF_COUNT_CACHE, ckey, (sig[0], sig[1], cached_cnt), 8192)
                         done_proofs += cached_cnt
+                        if hk_ho:
+                            by_harness_ho[hk_ho]["done_proofs"] += cached_cnt
                     elif name == "processing":
                         try:
                             age = max(0.0, now - p.stat().st_mtime)
@@ -2640,6 +2742,7 @@ def _submitter_summary(cfg: FleetConfig) -> dict[str, Any]:
             _DONE_PROOF_COUNT_CACHE.pop(stale_k, None)
     counts["done_proofs"] = done_proofs
     counts["done_queued_proofs"] = done_proofs
+    counts["by_harness"] = by_harness_ho
 
     site_total = 0
     site_proof_receipts = 0
@@ -2963,9 +3066,18 @@ def _compute_conversion_telemetry(
 
     own_declared: dict[str, frozenset[str] | None] = {}
     unclosed_step_ids: set[str] = set()
+    w_to_h: dict[str, str] = {}
+    cfg_harnesses: list[str] = []
     if cfg is not None:
         from . import profile_sync
 
+        w_to_h = _worker_to_harness_map(cfg)
+        seen_cfg_h: set[str] = set()
+        for pool in cfg.pools:
+            hk = str(pool.get("harness") or "generic-mcp").strip().lower() or "generic-mcp"
+            if hk not in seen_cfg_h:
+                seen_cfg_h.add(hk)
+                cfg_harnesses.append(hk)
         own_declared = profile_sync._collect_own_reduction_declared_hs(cfg)
         if verified_solves is not None:
             unclosed_step_ids = _find_unclosed_own_step_ids(cfg, verified_solves)
@@ -3066,6 +3178,19 @@ def _compute_conversion_telemetry(
         unclosed_seen_probs: set[str] = set()
         event_unclosed_items: set[str] = set()
         seen_red_bundles: set[tuple[str, ...]] = set()
+        by_harness_acc: dict[str, dict[str, Any]] = {
+            hk: {
+                "claims": 0,
+                "solves": 0,
+                "uploaded_solves": 0,
+                "queued_solves": 0,
+                "resc_created": 0,
+                "resc_hydrated": 0,
+                "hydrated_probs": set(),
+                "solved_probs": set(),
+            }
+            for hk in cfg_harnesses
+        }
         bundle_kinds = ("atomic_submit_ok",) if verified_solves is not None else ("atomic_handoff", "atomic_submit_ok")
 
         if verified_solves is None:
@@ -3127,13 +3252,20 @@ def _compute_conversion_telemetry(
                 continue
             kind = str(ev.get("kind") or ev.get("event") or "")
             prob = clean_problem_id(str(ev.get("problem") or ev.get("problem_id") or ev.get("target") or ""))
+            ev_hk = w_to_h.get(_normalize_attribution_worker(ev.get("worker")), "") if w_to_h else ""
             if kind == "rescue_created":
                 resc_created += 1
+                if ev_hk in by_harness_acc:
+                    by_harness_acc[ev_hk]["resc_created"] += 1
                 continue
             if kind == "rescue_hydrate":
                 resc_hydrated += 1
                 if prob:
                     hydrated_probs.add(prob)
+                if ev_hk in by_harness_acc:
+                    by_harness_acc[ev_hk]["resc_hydrated"] += 1
+                    if prob:
+                        by_harness_acc[ev_hk]["hydrated_probs"].add(prob)
                 continue
             if kind in bundle_kinds:
                 raw_items_b = ev.get("items")
@@ -3157,6 +3289,8 @@ def _compute_conversion_telemetry(
                                 partial_r_h1_bundles += 1
             if kind == "claim" and prob:
                 claims_n += 1
+                if ev_hk in by_harness_acc:
+                    by_harness_acc[ev_hk]["claims"] += 1
                 dk = _depth_key(prob)
                 lk = _leaf_bucket(prob)
                 fk = extract_root_family(prob)
@@ -3194,9 +3328,21 @@ def _compute_conversion_telemetry(
                 if not sid or sid.startswith(("receipt:", "event:", "atomic:")):
                     continue
                 before_n = solves_n
-                _record_solve(clean_problem_id(sid))
+                clean_sid = clean_problem_id(sid)
+                _record_solve(clean_sid)
                 if solves_n > before_n:
                     uploaded_solves_n += 1
+                s_hk = w_to_h.get(_normalize_attribution_worker(s.get("worker")), "") if w_to_h else ""
+                if (
+                    s_hk in by_harness_acc
+                    and clean_sid
+                    and not is_reduction_id(clean_sid)
+                    and clean_sid not in unclosed_step_ids
+                    and clean_sid not in by_harness_acc[s_hk]["solved_probs"]
+                ):
+                    by_harness_acc[s_hk]["solved_probs"].add(clean_sid)
+                    by_harness_acc[s_hk]["solves"] += 1
+                    by_harness_acc[s_hk]["uploaded_solves"] += 1
             if queued_solves:
                 for qs in queued_solves:
                     if not isinstance(qs, dict):
@@ -3208,9 +3354,21 @@ def _compute_conversion_telemetry(
                     if not qid:
                         continue
                     before_n = solves_n
-                    _record_solve(clean_problem_id(qid))
+                    clean_qid = clean_problem_id(qid)
+                    _record_solve(clean_qid)
                     if solves_n > before_n:
                         queued_solves_n += 1
+                    q_hk = w_to_h.get(_normalize_attribution_worker(qs.get("worker")), "") if w_to_h else ""
+                    if (
+                        q_hk in by_harness_acc
+                        and clean_qid
+                        and not is_reduction_id(clean_qid)
+                        and clean_qid not in unclosed_step_ids
+                        and clean_qid not in by_harness_acc[q_hk]["solved_probs"]
+                    ):
+                        by_harness_acc[q_hk]["solved_probs"].add(clean_qid)
+                        by_harness_acc[q_hk]["solves"] += 1
+                        by_harness_acc[q_hk]["queued_solves"] += 1
 
         top_fams = dict(
             sorted(
@@ -3218,6 +3376,22 @@ def _compute_conversion_telemetry(
                 key=lambda kv: (-(kv[1]["claims"] + kv[1]["solves"]), kv[0]),
             )[:12]
         )
+        by_harness_conv: dict[str, dict[str, Any]] = {}
+        for hk, acc in by_harness_acc.items():
+            hc = int(acc["claims"])
+            hs = int(acc["solves"])
+            by_harness_conv[hk] = {
+                "claims": hc,
+                "solves": hs,
+                "uploaded_solves": int(acc["uploaded_solves"]),
+                "queued_solves": int(acc["queued_solves"]),
+                "conversion_rate": round(hs / hc, 4) if hc > 0 else None,
+                "rescues": {
+                    "created": int(acc["resc_created"]),
+                    "hydrated": int(acc["resc_hydrated"]),
+                    "solves": len(acc["hydrated_probs"] & acc["solved_probs"]),
+                },
+            }
         out[label] = {
             "claims": claims_n,
             "solves": solves_n,
@@ -3229,6 +3403,7 @@ def _compute_conversion_telemetry(
             "by_depth": by_depth,
             "by_leaf": by_leaf,
             "by_family": top_fams,
+            "by_harness": by_harness_conv,
             "rescues": {
                 "created": resc_created,
                 "hydrated": resc_hydrated,
@@ -4398,12 +4573,33 @@ def run_audit(
     from . import rescue as _rescue_mod
 
     c6_resc = ((conversion.get("6h") or {}).get("rescues") or {}) if isinstance(conversion, dict) else {}
+    c6_by_h = ((conversion.get("6h") or {}).get("by_harness") or {}) if isinstance(conversion, dict) else {}
+    w_to_h_rs = _worker_to_harness_map(cfg)
+    rescue_by_harness: dict[str, dict[str, int]] = {}
+    for pool in cfg.pools:
+        hk = str(pool.get("harness") or "generic-mcp").strip().lower() or "generic-mcp"
+        if hk not in rescue_by_harness:
+            hr = (c6_by_h.get(hk) or {}).get("rescues") or {}
+            rescue_by_harness[hk] = {
+                "open": 0,
+                "created_6h": int(hr.get("created") or 0),
+                "hydrated_6h": int(hr.get("hydrated") or 0),
+                "closed_6h": int(hr.get("solves") or 0),
+            }
+    for rb in open_rescues:
+        if not isinstance(rb, dict):
+            continue
+        rw = _normalize_attribution_worker(rb.get("claimed_by") or rb.get("source_worker"))
+        rhk = w_to_h_rs.get(rw, "")
+        if rhk in rescue_by_harness:
+            rescue_by_harness[rhk]["open"] += 1
     rescue_summary = {
         "open": len(open_rescues),
         "cap": int(getattr(_rescue_mod, "_MAX_OPEN_RESCUES", 150)),
         "created_6h": int(c6_resc.get("created") or 0),
         "hydrated_6h": int(c6_resc.get("hydrated") or 0),
         "closed_6h": int(c6_resc.get("solves") or 0),
+        "by_harness": rescue_by_harness,
     }
 
     from .submitter import _read_site_upload_backoff

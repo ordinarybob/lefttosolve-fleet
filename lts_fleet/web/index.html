@@ -43,6 +43,13 @@
       </div>
 
       <div class="topbar-right">
+        <div class="topbar-harness-wrap hidden" id="harness-view-wrap">
+          <button type="button" class="btn btn-secondary btn-sm topbar-harness-btn" id="btn-harness-view" aria-haspopup="menu" aria-expanded="false" aria-controls="harness-view-menu" title="Filter Overview windows, data, and metrics to a single AI harness">
+            <span class="harness-view-dot dot-all" id="harness-view-dot" aria-hidden="true"></span>
+            <span id="harness-view-label">Harness View: All</span>
+          </button>
+          <div class="palette-menu harness-view-menu hidden" id="harness-view-menu" role="menu" aria-label="Harness View"></div>
+        </div>
         <span class="status-pill status-muted" id="topbar-status" title="Fleet status">Loading...</span>
         <span class="toolbar-sep toolbar-sep-rt" aria-hidden="true"></span>
 
@@ -198,7 +205,7 @@
             <div class="hero-card-head" data-win-drag-handle="hero-internal">
               <div class="hero-card-title-row">
                 <span class="ov-win-grip" title="Drag to move window" aria-hidden="true">&#8942;&#8942;</span>
-                <h2 class="card-title">This Fleet</h2>
+                <h2 class="card-title" id="ov-hero-internal-title">This Fleet</h2>
                 <span class="scope-pill scope-live">Realtime</span>
               </div>
               <div class="win-head-actions">

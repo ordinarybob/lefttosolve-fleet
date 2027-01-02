@@ -315,6 +315,15 @@
     solverManualOverrides: new Set(),
     criticDetailsOpen: false,
     criticStripSig: "",
+    overviewHarnessView: (() => {
+      try {
+        const raw = window.localStorage.getItem("lts_overview_harness_view");
+        const v = String(raw || "all").trim().toLowerCase();
+        return /^(?:all|[a-z0-9][a-z0-9_-]{0,40})$/.test(v) ? v : "all";
+      } catch (_e) {
+        return "all";
+      }
+    })(),
     feedViewMode: new Map(),
     feedTranscripts: new Map(),
     feedPinnedBottom: new Map(),
@@ -1785,6 +1794,19 @@
           : "Reset Overview window positions, sizes, collapse states, and gutter harness groups to default";
       }
     }
+    if (canApply("overview_harness_view") && typeof prefs.overview_harness_view === "string") {
+      const hv = prefs.overview_harness_view.trim().toLowerCase();
+      if (/^(?:all|[a-z0-9][a-z0-9_-]{0,40})$/.test(hv)) {
+        state.overviewHarnessView = hv;
+        safeStorageSet(window.localStorage, "lts_overview_harness_view", hv);
+        state.criticStripSig = "";
+        railRenderSigs.overseer = "";
+        railRenderSigs.solver = "";
+        if (state.overview) {
+          renderOverview(state.overview, { fromFilter: true });
+        }
+      }
+    }
     if ((feedsChanged || layoutChanged) && state.overview) renderSideFeeds(state.overview);
   }
 
@@ -2116,6 +2138,8 @@
     state.provAttemptSeq += 1;
     state.provCancelPending = false;
     state.overview = null;
+    state.overviewHarnessView = "all";
+    safeStorageRemove(window.localStorage, "lts_overview_harness_view");
     state.bootInitialized = null;
     safeStorageRemove(window.sessionStorage, OVERVIEW_CACHE_KEY);
     state.prompts = null;
@@ -2736,24 +2760,35 @@
   function renderPoolsList(data, opts = {}) {
     const poolsEl = $("ov-pools-list");
     if (!poolsEl) return;
-    const rawPools = Array.isArray(data.pools)
+    const rawPoolsAll = Array.isArray(data.pools)
       ? data.pools
       : data.pools && Array.isArray(data.pools.pools)
         ? data.pools.pools
         : [];
+    const activeHarness = opts && opts.activeHarness ? String(opts.activeHarness) : "all";
+    const isFiltered = activeHarness !== "all";
+    const rawPools = Array.isArray(opts && opts.poolsOverride)
+      ? opts.poolsOverride
+      : isFiltered
+        ? rawPoolsAll.filter((p) => p && normHarnessKey(p.harness) === activeHarness)
+        : rawPoolsAll;
     const ovRuntimeList =
       data.overseers_runtime && Array.isArray(data.overseers_runtime.overseers)
         ? data.overseers_runtime.overseers
         : [];
     const hasConfig = Boolean(data.has_config);
     const initialized = Boolean(data.initialized);
-    const auditWorkers =
+    const auditWorkersAll =
       data.audit && Array.isArray(data.audit.workers) ? data.audit.workers : [];
+    const auditWorkers = isFiltered
+      ? auditWorkersAll.filter((w) => w && normHarnessKey(w.harness) === activeHarness)
+      : auditWorkersAll;
 
-    // Always hide redundant single-pool card and fold its metadata + CLI controls into Problem Solvers
+    // Always hide redundant single-pool card in All view and fold its metadata into Problem Solvers;
+    // keep it visible when filtered to a single harness so Start/Stop + quick model/effort controls stay accessible.
     const { isPaused } = resolvePauseState(data);
-    const singlePool = rawPools.length === 1 ? rawPools[0] : null;
-    const hidePoolsCard = rawPools.length <= 1;
+    const singlePool = !isFiltered && rawPools.length === 1 ? rawPools[0] : null;
+    const hidePoolsCard = isFiltered ? rawPools.length === 0 : rawPools.length <= 1;
     toggleHidden("ov-card-pools", hidePoolsCard);
     toggleHidden("btn-ov-configure-pools", false);
 
@@ -3126,6 +3161,136 @@
     return w || "Fleet";
   }
 
+  let _harnessViewMenuSig = "";
+
+  function normHarnessKey(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    return s || "";
+  }
+
+  function normWorkerKey(raw) {
+    let s = String(raw || "").trim().toLowerCase();
+    if (s.startsWith("solver-")) s = s.slice(7);
+    return s;
+  }
+
+  function getConfiguredHarnesses(data) {
+    const rawPools = data && Array.isArray(data.pools)
+      ? data.pools
+      : data && data.pools && Array.isArray(data.pools.pools)
+        ? data.pools.pools
+        : [];
+    const map = new Map();
+    rawPools.forEach((p) => {
+      if (!p || typeof p !== "object") return;
+      const hk = normHarnessKey(p.harness);
+      if (!hk) return;
+      if (!map.has(hk)) {
+        map.set(hk, { harness: hk, label: harnessLabel(hk), running: 0, total: 0, cooling: false });
+      }
+      const ent = map.get(hk);
+      ent.running += Number(p.running_count || 0);
+      ent.total += countPoolWorkers(p);
+      if (p.cooling_down || (p.cooldown && typeof p.cooldown === "object")) ent.cooling = true;
+    });
+    return Array.from(map.values());
+  }
+
+  function resolveActiveHarnessView(data) {
+    const cur = String(state.overviewHarnessView || "all").trim().toLowerCase() || "all";
+    if (cur === "all") return "all";
+    const configured = getConfiguredHarnesses(data);
+    if (configured.length > 0 && !configured.some((h) => h.harness === cur)) {
+      return "all";
+    }
+    if (!configured.length) return "all";
+    return cur;
+  }
+
+  function setHarnessViewMenuOpen(open) {
+    const menu = $("harness-view-menu");
+    const btn = $("btn-harness-view");
+    const isOpen = Boolean(open);
+    if (menu) menu.classList.toggle("hidden", !isOpen);
+    if (btn) btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+  }
+
+  function closeHarnessViewMenu() {
+    setHarnessViewMenuOpen(false);
+  }
+
+  function toggleHarnessViewMenu() {
+    const menu = $("harness-view-menu");
+    if (!menu) return;
+    setHarnessViewMenuOpen(menu.classList.contains("hidden"));
+  }
+
+  function renderHarnessViewDropdown(data) {
+    const wrap = $("harness-view-wrap");
+    const btn = $("btn-harness-view");
+    const lbl = $("harness-view-label");
+    const dot = $("harness-view-dot");
+    const menu = $("harness-view-menu");
+    const isInit = Boolean(data && (data.initialized || (state.wizardProvisionDone && data.has_config)));
+    const configured = getConfiguredHarnesses(data);
+    if (wrap) wrap.classList.toggle("hidden", !(isInit && configured.length > 0));
+    const active = resolveActiveHarnessView(data);
+    const activeEntry = configured.find((h) => h.harness === active) || null;
+    if (lbl) {
+      lbl.textContent = active === "all" ? "Harness View: All" : `Harness View: ${harnessLabel(active)}`;
+    }
+    if (btn) btn.classList.toggle("is-filtered", active !== "all");
+    if (dot) {
+      let dotCls = "dot-all";
+      if (activeEntry) {
+        if (activeEntry.cooling) dotCls = "dot-warn";
+        else if (activeEntry.running > 0) dotCls = "dot-ok";
+        else dotCls = "dot-muted";
+      }
+      dot.className = `harness-view-dot ${dotCls}`;
+    }
+    if (menu) {
+      const sig = JSON.stringify([active, configured.map((h) => [h.harness, h.running, h.total, h.cooling])]);
+      if (sig !== _harnessViewMenuSig) {
+        const items = [
+          `<button type="button" class="palette-opt js-harness-view-opt${active === "all" ? " is-selected" : ""}" role="menuitemradio" data-harness="all" aria-checked="${active === "all" ? "true" : "false"}"><span class="harness-view-dot dot-all" aria-hidden="true"></span><span class="palette-opt-name">All Harnesses</span><span class="palette-opt-tag mono">${esc(configured.length)}</span></button>`,
+        ];
+        configured.forEach((h) => {
+          const sel = active === h.harness;
+          const dc = h.cooling ? "dot-warn" : h.running > 0 ? "dot-ok" : "dot-muted";
+          items.push(
+            `<button type="button" class="palette-opt js-harness-view-opt${sel ? " is-selected" : ""}" role="menuitemradio" data-harness="${esc(h.harness)}" aria-checked="${sel ? "true" : "false"}"><span class="harness-view-dot ${dc}" aria-hidden="true"></span><span class="palette-opt-name">${esc(h.label)}</span><span class="palette-opt-tag mono">${esc(h.running)}/${esc(h.total)}</span></button>`
+          );
+        });
+        menu.innerHTML = items.join("");
+        _harnessViewMenuSig = sig;
+      }
+    }
+  }
+
+  function setOverviewHarnessView(harnessKey, { persist = true, switchToOverview = false } = {}) {
+    const raw = String(harnessKey || "all").trim().toLowerCase();
+    const next = /^(?:all|[a-z0-9][a-z0-9_-]{0,40})$/.test(raw) ? raw : "all";
+    state.overviewHarnessView = next;
+    safeStorageSet(window.localStorage, "lts_overview_harness_view", next);
+    if (persist) {
+      saveUiPrefsToServer({ overview_harness_view: next }, { immediate: true });
+    }
+    state.criticStripSig = "";
+    railRenderSigs.overseer = "";
+    railRenderSigs.solver = "";
+    if (switchToOverview && state.activeTab !== "overview") {
+      switchTab("overview");
+    }
+    if (state.overview) {
+      renderOverview(state.overview, { fromFilter: true });
+      if (state.overviewLayout && state.overviewLayout.mode === "free") {
+        applyOverviewLayout({ persist: false, skipServer: true });
+      }
+    }
+    return next;
+  }
+
   function renderOverview(data, opts = {}) {
     clearBootPending();
     if (data && data.harness_models && typeof data.harness_models === "object") {
@@ -3175,33 +3340,94 @@
       setText("paused-banner-detail", formatPauseBannerDetail(pauseReason));
     }
 
-    const workersForBanner = Array.isArray(audit.workers) ? audit.workers : [];
+    const activeHarness = resolveActiveHarnessView(data);
+    const isFiltered = activeHarness !== "all";
+    const hLabel = isFiltered ? harnessLabel(activeHarness) : "";
+    const allPoolsForFilter = Array.isArray(data.pools)
+      ? data.pools
+      : data.pools && Array.isArray(data.pools.pools)
+        ? data.pools.pools
+        : [];
+    const harnessPoolList = isFiltered
+      ? allPoolsForFilter.filter((p) => p && normHarnessKey(p.harness) === activeHarness)
+      : allPoolsForFilter;
+    const harnessPoolNames = new Set(
+      harnessPoolList.map((p) => String(p.name || "default").trim().toLowerCase())
+    );
+    const allWorkersRaw = Array.isArray(audit.workers) ? audit.workers : [];
+    const isUncfgWorkerObj = (w) =>
+      Array.isArray(w && w.flags) && w.flags.includes("UNCONFIGURED_WORKER");
+    const harnessWorkers = isFiltered
+      ? allWorkersRaw.filter(
+          (w) => w && !isUncfgWorkerObj(w) && normHarnessKey(w.harness) === activeHarness
+        )
+      : allWorkersRaw;
+    const harnessWorkerIds = new Set();
+    harnessPoolList.forEach((p) => {
+      (Array.isArray(p.worker_names) ? p.worker_names : []).forEach((wn) => {
+        const nk = normWorkerKey(wn);
+        if (nk) harnessWorkerIds.add(nk);
+      });
+    });
+    harnessWorkers.forEach((w) => {
+      const nk = normWorkerKey(w.worker);
+      if (nk) harnessWorkerIds.add(nk);
+    });
+    renderHarnessViewDropdown(data);
+    const liveWrapEl = $("ov-live-content");
+    if (liveWrapEl && liveWrapEl.classList) {
+      liveWrapEl.classList.toggle("is-harness-filtered", isFiltered);
+    }
+    toggleHidden("ov-hero-external", isFiltered);
+    toggleHidden("ov-card-services", isFiltered);
+
+    const workersForBanner = harnessWorkers;
     const coolingWorkers = workersForBanner.filter((w) => w && (w.state === "QUOTA_COOLDOWN" || w.cooldown));
     const liveStatusBanner = $("ov-live-status-banner");
     const clearCooldownBannerBtn = $("btn-banner-clear-cooldown");
     if (liveStatusBanner) {
       const rtBanner = data.realtime_metrics && typeof data.realtime_metrics === "object" ? data.realtime_metrics : {};
       const servicesUpNow = Number((audit.daemons && audit.daemons.running_count) || 0) > 0;
-      const anyCliActiveNow =
-        Number(rtBanner.active_cli_solvers_count ?? 0) > 0 ||
-        (Array.isArray(data.pools) &&
-          data.pools.some(
+      const poolsForBanner = isFiltered ? harnessPoolList : allPoolsForFilter;
+      const anyCliActiveNow = isFiltered
+        ? poolsForBanner.some(
             (p) =>
               p &&
-              (Array.isArray(p.workers) &&
-                p.workers.some((w) => w && w.running && w.mode === "cli_dispatch"))
-          ));
+              Array.isArray(p.workers) &&
+              p.workers.some((w) => w && w.running && w.mode === "cli_dispatch")
+          ) || poolsForBanner.some((p) => p && p.mode === "cli_dispatch" && Number(p.running_count || 0) > 0)
+        : Number(rtBanner.active_cli_solvers_count ?? 0) > 0 ||
+          poolsForBanner.some(
+            (p) =>
+              p &&
+              Array.isArray(p.workers) &&
+              p.workers.some((w) => w && w.running && w.mode === "cli_dispatch")
+          );
+      const anyMcpActiveNow = isFiltered
+        ? workersForBanner.some(
+            (w) =>
+              w &&
+              (Array.isArray(w.active_claims) && w.active_claims.length > 0 ||
+                Boolean(w.active_compile_slot) ||
+                (w.idle_min !== null && w.idle_min !== undefined && Number(w.idle_min) < 15))
+          )
+        : Number(rtBanner.active_mcp_solvers_count ?? 0) > 0;
       const idleNoSolvers =
         !isPaused &&
         !fleetBlockedExt &&
         servicesUpNow &&
         !anyCliActiveNow &&
-        Number(rtBanner.active_mcp_solvers_count ?? 0) === 0;
+        !anyMcpActiveNow;
       const authWaitingMap =
         audit.hygiene && audit.hygiene.auth_waiting_pools && typeof audit.hygiene.auth_waiting_pools === "object"
           ? audit.hygiene.auth_waiting_pools
           : {};
-      const authWaitingEntries = Object.values(authWaitingMap).filter((v) => v && typeof v === "object");
+      const authWaitingEntries = Object.values(authWaitingMap).filter(
+        (v) =>
+          v &&
+          typeof v === "object" &&
+          (!isFiltered || normHarnessKey(v.harness) === activeHarness)
+      );
       if (clearCooldownBannerBtn) {
         clearCooldownBannerBtn.hidden = true;
         toggleHidden("btn-banner-clear-cooldown", true);
@@ -3214,7 +3440,7 @@
               .filter(Boolean)
           )
         );
-        const waitingHarnessLabel = harnessNames.length > 0 ? harnessNames.join(" / ") : "AI";
+        const waitingHarnessLabel = harnessNames.length > 0 ? harnessNames.join(" / ") : (isFiltered ? hLabel : "AI");
         liveStatusBanner.className = "banner banner-warn";
         setText("ov-live-status-title", `Waiting for ${waitingHarnessLabel} sign-in`);
         setText(
@@ -3225,18 +3451,20 @@
       } else if (idleNoSolvers && (coolingWorkers.length === 0 || coolingWorkers.length < workersForBanner.length)) {
         const daemonsBtnLive = $("btn-daemons-toggle");
         const startLbl =
-          daemonsBtnLive && daemonsBtnLive.dataset && daemonsBtnLive.dataset.action === "start_fleet" && daemonsBtnLive.textContent
+          !isFiltered && daemonsBtnLive && daemonsBtnLive.dataset && daemonsBtnLive.dataset.action === "start_fleet" && daemonsBtnLive.textContent
             ? daemonsBtnLive.textContent.trim()
             : "";
         const partialCoolNote = coolingWorkers.length > 0
           ? ` (${coolingWorkers.length} solver${coolingWorkers.length === 1 ? "" : "s"} currently cooling down)`
           : "";
-        const actionHint = startLbl
-          ? `Click ${startLbl} to begin solving.`
-          : "Start a solver pool or open Prompts to begin solving.";
+        const actionHint = isFiltered
+          ? `Start the ${hLabel} pool below to begin solving.`
+          : startLbl
+            ? `Click ${startLbl} to begin solving.`
+            : "Start a solver pool or open Prompts to begin solving.";
         liveStatusBanner.className = "banner banner-info";
-        setText("ov-live-status-title", "No solvers running");
-        setText("ov-live-status-detail", `Background services are live, but no solver is currently running${partialCoolNote}. ${actionHint}`);
+        setText("ov-live-status-title", isFiltered ? `No ${hLabel} solvers running` : "No solvers running");
+        setText("ov-live-status-detail", `Background services are live, but no ${isFiltered ? `${hLabel} ` : ""}solver is currently running${partialCoolNote}. ${actionHint}`);
         toggleHidden("ov-live-status-banner", false);
       } else {
         toggleHidden("ov-live-status-banner", true);
@@ -3250,7 +3478,64 @@
     const rt = data.realtime_metrics && typeof data.realtime_metrics === "object" ? data.realtime_metrics : {};
     const rtClosing = rt.closing_solves_per_hour && typeof rt.closing_solves_per_hour === "object" ? rt.closing_solves_per_hour : {};
     const rtSolves = rt.solves_per_hour || {};
+
+    // Resolve per-harness velocity slice (using backend by_harness when present, or aggregating worker slices)
+    let hVel = null;
+    if (isFiltered) {
+      if (vel.by_harness && typeof vel.by_harness[activeHarness] === "object") {
+        hVel = vel.by_harness[activeHarness];
+      } else {
+        const agg = {
+          total: 0, closing_total: 0, direct_roots_total: 0, unclosed_partial_total: 0,
+          queued_verified_total: 0,
+          closing_counts: { "1h": 0, "4h": 0, "24h": 0 },
+          queued_verified_counts: { "1h": 0, "4h": 0, "24h": 0 },
+          act_sums: { "1h": 0, "4h": 0, "24h": 0 },
+          n: 0,
+        };
+        harnessWorkers.forEach((w) => {
+          const wv = (w && w.verified_solves_per_hour) || {};
+          agg.total += Number(wv.total || 0);
+          agg.closing_total += Number(wv.closing_total ?? wv.total ?? 0);
+          agg.direct_roots_total += Number(wv.direct_roots_total || 0);
+          agg.unclosed_partial_total += Number(wv.unclosed_partial_total || 0);
+          agg.queued_verified_total += Number(wv.queued_verified_total || 0);
+          const cc = wv.closing_counts || {};
+          const qc = wv.queued_verified_counts || {};
+          const ah = wv.active_hours || {};
+          ["1h", "4h", "24h"].forEach((k) => {
+            agg.closing_counts[k] += Number(cc[k] || 0);
+            agg.queued_verified_counts[k] += Number(qc[k] || 0);
+            agg.act_sums[k] += ah[k] !== undefined && ah[k] !== null ? Number(ah[k]) : (k === "1h" ? 1 : k === "4h" ? 4 : 24);
+          });
+          agg.n += 1;
+        });
+        const calcRate = (cnt, win) => {
+          const maxH = win === "1h" ? 1 : win === "4h" ? 4 : 24;
+          const avgH = agg.n > 0 ? agg.act_sums[win] / agg.n : maxH;
+          return avgH >= 1 / 60 ? Math.round((cnt / avgH) * 100) / 100 : 0;
+        };
+        hVel = {
+          total: agg.total,
+          closing_total: agg.closing_total,
+          direct_roots_total: agg.direct_roots_total,
+          closed_steps_total: Math.max(0, agg.closing_total - agg.direct_roots_total),
+          unclosed_partial_total: agg.unclosed_partial_total,
+          queued_verified_total: agg.queued_verified_total,
+          closing_1h: calcRate(agg.closing_counts["1h"], "1h"),
+          closing_4h: calcRate(agg.closing_counts["4h"], "4h"),
+          closing_24h: calcRate(agg.closing_counts["24h"], "24h"),
+          effective_closing_1h: calcRate(agg.closing_counts["1h"] + agg.queued_verified_counts["1h"], "1h"),
+          effective_closing_4h: calcRate(agg.closing_counts["4h"] + agg.queued_verified_counts["4h"], "4h"),
+          effective_closing_24h: calcRate(agg.closing_counts["24h"] + agg.queued_verified_counts["24h"], "24h"),
+        };
+      }
+    }
+
     const pickRate = (win) => {
+      if (isFiltered && hVel) {
+        return Number(hVel[`closing_${win}`] ?? hVel[win] ?? 0);
+      }
       if (rtClosing[win] !== undefined && rtClosing[win] !== null) return Number(rtClosing[win]);
       const ck = `closing_${win}`;
       if (fleetVel[ck] !== undefined && fleetVel[ck] !== null) return Number(fleetVel[ck]);
@@ -3260,63 +3545,113 @@
     const rate1h = pickRate("1h");
     const rate4h = pickRate("4h");
     const rate24h = pickRate("24h");
-    const closingTotal =
-      rt.closing_total !== undefined && rt.closing_total !== null
+    const closingTotal = isFiltered && hVel
+      ? Number(hVel.closing_total ?? hVel.total ?? 0)
+      : rt.closing_total !== undefined && rt.closing_total !== null
         ? Number(rt.closing_total)
         : fleetVel.closing_total !== undefined && fleetVel.closing_total !== null
           ? Number(fleetVel.closing_total)
           : Number(rt.local_verified_total ?? fleetVel.total_verified ?? 0);
-    const directRoots =
-      rt.direct_roots_total !== undefined && rt.direct_roots_total !== null
+    const directRoots = isFiltered && hVel
+      ? Number(hVel.direct_roots_total ?? 0)
+      : rt.direct_roots_total !== undefined && rt.direct_roots_total !== null
         ? Number(rt.direct_roots_total)
         : Number(fleetVel.direct_roots_total ?? 0);
-    const closedSteps =
-      rt.closed_steps_total !== undefined && rt.closed_steps_total !== null
+    const closedSteps = isFiltered && hVel
+      ? Number(hVel.closed_steps_total ?? Math.max(0, closingTotal - directRoots))
+      : rt.closed_steps_total !== undefined && rt.closed_steps_total !== null
         ? Number(rt.closed_steps_total)
         : fleetVel.closed_steps_total !== undefined && fleetVel.closed_steps_total !== null
           ? Number(fleetVel.closed_steps_total)
           : Math.max(0, closingTotal - directRoots);
-    const unclosedLegacy =
-      rt.unclosed_partial_total !== undefined && rt.unclosed_partial_total !== null
+    const unclosedLegacy = isFiltered && hVel
+      ? Number(hVel.unclosed_partial_total ?? 0)
+      : rt.unclosed_partial_total !== undefined && rt.unclosed_partial_total !== null
         ? Number(rt.unclosed_partial_total)
         : Number(fleetVel.unclosed_partial_total ?? 0);
-    const queuedVerifiedTotal = Number(
-      rt.queued_verified_total !== undefined && rt.queued_verified_total !== null
-        ? rt.queued_verified_total
-        : (fleetVel.queued_verified_total ?? 0)
-    );
-    const effRate1h = Number(
-      rt.effective_closing_1h !== undefined && rt.effective_closing_1h !== null
-        ? rt.effective_closing_1h
-        : (fleetVel.effective_closing_1h ?? rate1h)
-    );
-    const effRate4h = Number(
-      rt.effective_closing_4h !== undefined && rt.effective_closing_4h !== null
-        ? rt.effective_closing_4h
-        : (fleetVel.effective_closing_4h ?? rate4h)
-    );
-    const effRate24h = Number(
-      rt.effective_closing_24h !== undefined && rt.effective_closing_24h !== null
-        ? rt.effective_closing_24h
-        : (fleetVel.effective_closing_24h ?? rate24h)
-    );
+    const queuedVerifiedTotal = isFiltered && hVel
+      ? Number(hVel.queued_verified_total ?? 0)
+      : Number(
+          rt.queued_verified_total !== undefined && rt.queued_verified_total !== null
+            ? rt.queued_verified_total
+            : (fleetVel.queued_verified_total ?? 0)
+        );
+    const effRate1h = isFiltered && hVel
+      ? Number(hVel.effective_closing_1h ?? rate1h)
+      : Number(
+          rt.effective_closing_1h !== undefined && rt.effective_closing_1h !== null
+            ? rt.effective_closing_1h
+            : (fleetVel.effective_closing_1h ?? rate1h)
+        );
+    const effRate4h = isFiltered && hVel
+      ? Number(hVel.effective_closing_4h ?? rate4h)
+      : Number(
+          rt.effective_closing_4h !== undefined && rt.effective_closing_4h !== null
+            ? rt.effective_closing_4h
+            : (fleetVel.effective_closing_4h ?? rate4h)
+        );
+    const effRate24h = isFiltered && hVel
+      ? Number(hVel.effective_closing_24h ?? rate24h)
+      : Number(
+          rt.effective_closing_24h !== undefined && rt.effective_closing_24h !== null
+            ? rt.effective_closing_24h
+            : (fleetVel.effective_closing_24h ?? rate24h)
+        );
     const siteBackoff =
       (rt.site_upload_backoff && typeof rt.site_upload_backoff === "object" ? rt.site_upload_backoff : null) ||
       (audit.site_upload_backoff && typeof audit.site_upload_backoff === "object" ? audit.site_upload_backoff : null) ||
       null;
-    const activeSolvers = Number(rt.active_solvers_count ?? 0);
-    const activeCliSolvers = Number(rt.active_cli_solvers_count ?? 0);
-    const activeMcpSolvers = Number(rt.active_mcp_solvers_count ?? 0);
-    const cfgWorkers = Number(rt.configured_workers_count ?? 0);
-    const activeClaims = Number(rt.active_claims_count ?? 0);
-    const localQTotal = Number(rt.local_queue_count ?? 0);
-    const checks1hFleet = Number(
+    let activeSolvers = Number(rt.active_solvers_count ?? 0);
+    let activeCliSolvers = Number(rt.active_cli_solvers_count ?? 0);
+    let activeMcpSolvers = Number(rt.active_mcp_solvers_count ?? 0);
+    let cfgWorkers = Number(rt.configured_workers_count ?? 0);
+    let activeClaims = Number(rt.active_claims_count ?? 0);
+    let localQTotal = Number(rt.local_queue_count ?? 0);
+    let checks1hFleet = Number(
       rt.checks_1h !== undefined && rt.checks_1h !== null ? rt.checks_1h : (audit.checks_1h || 0)
     );
-    const checksPass1hFleet = Number(
+    let checksPass1hFleet = Number(
       rt.checks_pass_1h !== undefined && rt.checks_pass_1h !== null ? rt.checks_pass_1h : (audit.checks_pass_1h || 0)
     );
+    if (isFiltered) {
+      cfgWorkers = Math.max(
+        harnessWorkers.length,
+        harnessPoolList.reduce((acc, p) => acc + countPoolWorkers(p), 0)
+      );
+      activeCliSolvers = 0;
+      activeMcpSolvers = 0;
+      harnessPoolList.forEach((p) => {
+        if (p.mode === "cli_dispatch" || CLI_DISPATCH_HARNESSES.has(normHarnessKey(p.harness))) {
+          activeCliSolvers += Number(p.running_count || 0);
+        }
+      });
+      activeClaims = harnessWorkers.reduce(
+        (acc, w) => acc + (Array.isArray(w.active_claims) ? w.active_claims.length : 0),
+        0
+      );
+      activeSolvers = activeCliSolvers;
+      if (!activeCliSolvers) {
+        activeMcpSolvers = harnessWorkers.filter(
+          (w) =>
+            (Array.isArray(w.active_claims) && w.active_claims.length > 0) ||
+            Boolean(w.active_compile_slot) ||
+            (w.idle_min !== null && w.idle_min !== undefined && Number(w.idle_min) < 15)
+        ).length;
+        activeSolvers = activeMcpSolvers;
+      }
+      localQTotal = queuedVerifiedTotal;
+      checks1hFleet = harnessWorkers.reduce(
+        (acc, w) => acc + Number((w.window_stats && w.window_stats.checks_1h) || 0),
+        0
+      );
+      checksPass1hFleet = harnessWorkers.reduce(
+        (acc, w) => acc + Number((w.window_stats && w.window_stats.checks_pass_1h) || 0),
+        0
+      );
+    }
     const checksPassPct = checks1hFleet > 0 ? Math.round((checksPass1hFleet / checks1hFleet) * 100) : 0;
+
+    setText("ov-hero-internal-title", isFiltered ? `${hLabel} Fleet` : "This Fleet");
 
     // Tile 1: Closed Proofs
     setText("ov-solves-total", fmtNumber(closingTotal));
@@ -3365,23 +3700,34 @@
       data.rescue_count !== undefined
         ? Number(data.rescue_count || 0)
         : Number(audit.rescue_count || 0);
-    const rescRaw =
+    const rescRawAll =
       (data.rescue_summary && typeof data.rescue_summary === "object" ? data.rescue_summary : null) ||
       (rt.rescue_summary && typeof rt.rescue_summary === "object" ? rt.rescue_summary : null) ||
       (audit.rescue_summary && typeof audit.rescue_summary === "object" ? audit.rescue_summary : null) ||
       null;
-    const conv6 =
+    const conv6All =
       (rt.conversion_6h && typeof rt.conversion_6h === "object" && Object.keys(rt.conversion_6h).length
         ? rt.conversion_6h
         : null) ||
       ((audit.conversion && typeof audit.conversion === "object" ? audit.conversion["6h"] : null) || {});
+    const conv6 = isFiltered
+      ? ((conv6All.by_harness && typeof conv6All.by_harness[activeHarness] === "object")
+          ? conv6All.by_harness[activeHarness]
+          : {})
+      : conv6All;
     const resc6 = conv6 && conv6.rescues && typeof conv6.rescues === "object" ? conv6.rescues : {};
-    const rescOpen = rescRaw ? Number(rescRaw.open ?? rescueCountFallback) : rescueCountFallback;
-    const rescCap = rescRaw ? Number(rescRaw.cap ?? 150) : 150;
+    const rescRaw = isFiltered
+      ? ((rescRawAll && rescRawAll.by_harness && typeof rescRawAll.by_harness[activeHarness] === "object")
+          ? { ...rescRawAll.by_harness[activeHarness], cap: rescRawAll.cap ?? 150 }
+          : null)
+      : rescRawAll;
+    const rescOpen = rescRaw ? Number(rescRaw.open ?? 0) : (isFiltered ? null : rescueCountFallback);
+    const rescCap = rescRaw ? Number(rescRaw.cap ?? 150) : Number((rescRawAll && rescRawAll.cap) ?? 150);
     const rescHydr6 = rescRaw && rescRaw.hydrated_6h !== undefined ? Number(rescRaw.hydrated_6h) : Number(resc6.hydrated || 0);
     const rescClosed6 = rescRaw && rescRaw.closed_6h !== undefined ? Number(rescRaw.closed_6h) : Number(resc6.solves || 0);
     setText("ov-local-active", `${activeSolvers} / ${cfgWorkers} active`);
     const modeBreakdown =
+      !isFiltered &&
       rt.active_cli_solvers_count !== undefined &&
       rt.active_mcp_solvers_count !== undefined &&
       activeCliSolvers > 0 &&
@@ -3389,13 +3735,17 @@
         ? ` (${activeCliSolvers} CLI · ${activeMcpSolvers} MCP)`
         : "";
     const rescTail = rescHydr6 > 0 ? ` (${rescClosed6}/${rescHydr6} closed)` : "";
+    const rescPart = rescOpen === null
+      ? "— rescues"
+      : `${fmtNumber(rescOpen)}/${fmtNumber(rescCap)} rescues${rescTail}`;
     setText(
       "ov-local-queue-sub",
-      `${activeClaims} claim${activeClaims === 1 ? "" : "s"}${modeBreakdown} · ${localQTotal} local queue · ${fmtNumber(rescOpen)}/${fmtNumber(rescCap)} rescues${rescTail}`
+      `${activeClaims} claim${activeClaims === 1 ? "" : "s"}${modeBreakdown} · ${localQTotal} local queue · ${rescPart}`
     );
 
     // Tile 4: Quality & Conversion (6h)
     const critic = audit.step_back_critic && typeof audit.step_back_critic === "object" ? audit.step_back_critic : null;
+    const criticMatchesHarness = !isFiltered || String((critic && critic.majority_harness) || "").trim().toLowerCase() === activeHarness;
     const qualityTile = $("ov-tile-quality");
     const qualitySubEl = $("ov-quality-sub");
     const c6Claims = Number(conv6.claims || 0);
@@ -3406,7 +3756,7 @@
     if (qualityTile) {
       qualityTile.classList.remove("hero-ok", "hero-warn", "hero-err");
     }
-    if (critic && critic.health) {
+    if (critic && critic.health && criticMatchesHarness) {
       const ch = String(critic.health).toUpperCase();
       const badPct = Math.round(Number(((critic.metrics || {}).weighted_bad_submit_rate) || 0) * 100);
       setText("ov-quality-val", `Critic: ${ch}`);
@@ -3432,10 +3782,10 @@
       if (rescHydr6 > 0) {
         qParts.push(`${fmtNumber(rescClosed6)}/${fmtNumber(rescHydr6)} rescues`);
       }
-      qualitySubEl.textContent = qParts.length ? qParts.join(" · ") : "Waiting for claims & audit";
+      qualitySubEl.textContent = qParts.length ? qParts.join(" · ") : (isFiltered ? `No ${hLabel} claims in 6h` : "Waiting for claims & audit");
       const qTipParts = [];
-      if (critic && critic.pathology && critic.pathology !== "none") qTipParts.push(`Pathology: ${critic.pathology}`);
-      const cRunner = critic && critic.runner && typeof critic.runner === "object" ? critic.runner : null;
+      if (critic && criticMatchesHarness && critic.pathology && critic.pathology !== "none") qTipParts.push(`Pathology: ${critic.pathology}`);
+      const cRunner = critic && criticMatchesHarness && critic.runner && typeof critic.runner === "object" ? critic.runner : null;
       if (cRunner && (cRunner.model || cRunner.effort)) {
         const rModel = String(cRunner.model || "default");
         const rEffort = String(cRunner.effort || "high");
@@ -3464,7 +3814,7 @@
 
     const rtSub = $("ov-rt-sub");
     if (rtSub) {
-      rtSub.textContent = "Closed-only pipeline";
+      rtSub.textContent = isFiltered ? `Closed-only pipeline · ${hLabel}` : "Closed-only pipeline";
     }
 
     // External (Attributed on lefttosolve.com/a/<handle>)
@@ -3619,12 +3969,22 @@
       `Reserved for system: ${ramReserve.toFixed(1)} GiB`
     );
 
-    const activeN = Number(gate.active_count || 0);
+    const activeSlotsAll = Array.isArray(gate.active_slots) ? gate.active_slots : [];
+    const activeSlots = isFiltered
+      ? activeSlotsAll.filter((s) => s && harnessWorkerIds.has(normWorkerKey(s.worker)))
+      : activeSlotsAll;
+    const waitTicketsAll = Array.isArray(gate.waiting_tickets) ? gate.waiting_tickets : [];
+    const waitTickets = isFiltered
+      ? waitTicketsAll.filter((t) => t && harnessWorkerIds.has(normWorkerKey(t.worker)))
+      : waitTicketsAll;
+    const activeN = isFiltered ? activeSlots.length : Number(gate.active_count || 0);
     const maxN = Math.max(1, Number(gate.max_slots || 1));
     const isRemoteGate = gate.source === "remote";
     setText(
       "ov-slots-text",
-      isRemoteGate ? `${activeN} / ${maxN} active (remote)` : `${activeN} / ${maxN} active`
+      isFiltered
+        ? (isRemoteGate ? `${activeN} / ${maxN} active (remote · ${hLabel})` : `${activeN} / ${maxN} active (${hLabel})`)
+        : (isRemoteGate ? `${activeN} / ${maxN} active (remote)` : `${activeN} / ${maxN} active`)
     );
 
     const pipsEl = $("ov-slot-pips");
@@ -3637,13 +3997,14 @@
       }
     }
 
-    const activeSlots = Array.isArray(gate.active_slots) ? gate.active_slots : [];
     const chipsEl = $("ov-slot-chips");
     if (chipsEl) {
       if (activeSlots.length) {
         chipsEl.innerHTML = activeSlots
           .map((s) => `<span class="slot-chip is-live mono"><span class="slot-dot" aria-hidden="true"></span>${esc(s.label)} (${esc(s.age_sec)}s)</span>`)
           .join("");
+      } else if (isFiltered) {
+        chipsEl.innerHTML = `<span class="small muted">Idle for ${esc(hLabel)}.</span>`;
       } else if (isRemoteGate) {
         chipsEl.innerHTML =
           activeN > 0
@@ -3654,7 +4015,6 @@
       }
     }
 
-    const waitTickets = Array.isArray(gate.waiting_tickets) ? gate.waiting_tickets : [];
     const waitEl = $("ov-slot-wait-chips");
     if (waitEl) {
       if (waitTickets.length) {
@@ -3682,50 +4042,75 @@
     } else {
       setText("ov-lean-budget", "--");
     }
-    setText("ov-slot-queue", String(gate.waiting_count ?? waitTickets.length));
+    setText("ov-slot-queue", String(isFiltered ? waitTickets.length : (gate.waiting_count ?? waitTickets.length)));
     renderBackendNodes(data, audit);
 
-    // Card 2: Proofs & Background Services
+    // Card 2: Proofs
     const isPrMode = data.submission_mode === "pr";
     setText("ov-sub-mode", isPrMode ? "Pull Requests" : "Fast signed upload");
     toggleHidden("ov-tile-site-receipts", isPrMode);
     toggleHidden("ov-tile-sent-prs", !isPrMode);
-    const hoDoneBundles = Number(handoff.done || 0);
+    const hHo = isFiltered && handoff.by_harness && typeof handoff.by_harness[activeHarness] === "object"
+      ? handoff.by_harness[activeHarness]
+      : null;
     const hoDoneEl = $("ov-ho-done");
-    if (hoDoneEl) {
-      hoDoneEl.textContent = fmtNumber(hoDoneBundles);
-      hoDoneEl.title =
-        handoff.done_proofs !== undefined && handoff.done_proofs !== null
-          ? `${fmtNumber(handoff.done_proofs)} proof record(s) across ${fmtNumber(hoDoneBundles)} completed bundle(s)`
-          : `${fmtNumber(hoDoneBundles)} completed bundle(s)`;
-    }
-    setText("ov-ho-pending", String(handoff.pending || 0));
-    setText("ov-ho-proc", String(handoff.processing || 0));
-    setText("ov-ho-raced", String(handoff.raced || 0));
-    setText("ov-ho-failed", String(handoff.failed || 0));
+    if (isFiltered) {
+      if (hoDoneEl) {
+        hoDoneEl.textContent = hHo ? fmtNumber(Number(hHo.done || 0)) : "--";
+        hoDoneEl.title = hHo
+          ? `${fmtNumber(Number(hHo.done_proofs || 0))} proof record(s) across ${fmtNumber(Number(hHo.done || 0))} completed ${hLabel} bundle(s)`
+          : `Waiting for ${hLabel} per-harness handoff counts`;
+      }
+      setText("ov-ho-pending", hHo ? String(hHo.pending || 0) : "--");
+      setText("ov-ho-proc", hHo ? String(hHo.processing || 0) : "--");
+      setText("ov-ho-raced", hHo ? String(hHo.raced || 0) : "--");
+      setText("ov-ho-failed", hHo ? String(hHo.failed || 0) : "--");
+      const hAcceptedN = hVel ? Number(hVel.total ?? hVel.closing_total ?? 0) : 0;
+      const siteRecEl = $("ov-site-receipts");
+      if (siteRecEl) {
+        siteRecEl.textContent = fmtNumber(hAcceptedN);
+        siteRecEl.title = `${fmtNumber(hAcceptedN)} verified proof(s) attributed to ${hLabel}`;
+      }
+      setText("ov-site-rejected", Number(batch.site_rejected || 0) > 0 ? "--" : "0");
+      setText("ov-sent-prs", "--");
+      setText("ov-batch-queue", `${fmtNumber(queuedVerifiedTotal)} queued`);
+    } else {
+      const hoDoneBundles = Number(handoff.done || 0);
+      if (hoDoneEl) {
+        hoDoneEl.textContent = fmtNumber(hoDoneBundles);
+        hoDoneEl.title =
+          handoff.done_proofs !== undefined && handoff.done_proofs !== null
+            ? `${fmtNumber(handoff.done_proofs)} proof record(s) across ${fmtNumber(hoDoneBundles)} completed bundle(s)`
+            : `${fmtNumber(hoDoneBundles)} completed bundle(s)`;
+      }
+      setText("ov-ho-pending", String(handoff.pending || 0));
+      setText("ov-ho-proc", String(handoff.processing || 0));
+      setText("ov-ho-raced", String(handoff.raced || 0));
+      setText("ov-ho-failed", String(handoff.failed || 0));
 
-    const proofReceiptsN =
-      batch.site_proof_receipts !== undefined && batch.site_proof_receipts !== null
-        ? Number(batch.site_proof_receipts)
-        : Number(batch.site_receipts || 0);
-    const redReceiptsN = Number(batch.site_reduction_receipts || 0);
-    const siteRecEl = $("ov-site-receipts");
-    if (siteRecEl) {
-      siteRecEl.textContent = fmtNumber(proofReceiptsN);
-      siteRecEl.title = redReceiptsN > 0
-        ? `${fmtNumber(proofReceiptsN)} proof files accepted (+${fmtNumber(redReceiptsN)} reduction files)`
-        : `${fmtNumber(proofReceiptsN)} proof files accepted`;
+      const proofReceiptsN =
+        batch.site_proof_receipts !== undefined && batch.site_proof_receipts !== null
+          ? Number(batch.site_proof_receipts)
+          : Number(batch.site_receipts || 0);
+      const redReceiptsN = Number(batch.site_reduction_receipts || 0);
+      const siteRecEl = $("ov-site-receipts");
+      if (siteRecEl) {
+        siteRecEl.textContent = fmtNumber(proofReceiptsN);
+        siteRecEl.title = redReceiptsN > 0
+          ? `${fmtNumber(proofReceiptsN)} proof files accepted (+${fmtNumber(redReceiptsN)} reduction files)`
+          : `${fmtNumber(proofReceiptsN)} proof files accepted`;
+      }
+      bumpOnIncrease("ov-site-receipts", "site_receipts", proofReceiptsN);
+      setText("ov-site-rejected", String(batch.site_rejected || 0));
+      setText("ov-sent-prs", String(batch.sent_prs || 0));
+      const batchSending = Number(batch.sending || 0);
+      setText(
+        "ov-batch-queue",
+        batchSending > 0
+          ? `${batch.queue || 0} queued · ${batchSending} sending`
+          : `${batch.queue || 0} queued`
+      );
     }
-    bumpOnIncrease("ov-site-receipts", "site_receipts", proofReceiptsN);
-    setText("ov-site-rejected", String(batch.site_rejected || 0));
-    setText("ov-sent-prs", String(batch.sent_prs || 0));
-    const batchSending = Number(batch.sending || 0);
-    setText(
-      "ov-batch-queue",
-      batchSending > 0
-        ? `${batch.queue || 0} queued · ${batchSending} sending`
-        : `${batch.queue || 0} queued`
-    );
     const refAgeEl = $("ov-refresher-age");
     if (refAgeEl) {
       const ages = [];
@@ -3767,13 +4152,9 @@
       }
     );
 
-    // Card 3: Worker Pools (auto-hidden when single non-CLI pool)
-    renderPoolsList(data, opts);
-    const rawPools = Array.isArray(data.pools)
-      ? data.pools
-      : data.pools && Array.isArray(data.pools.pools)
-        ? data.pools.pools
-        : [];
+    // Card 3: Worker Pools (auto-hidden when single non-CLI pool in All view)
+    renderPoolsList(data, { ...opts, activeHarness, poolsOverride: harnessPoolList });
+    const rawPools = harnessPoolList;
     const multiPool = rawPools.length > 1;
     const runtimeByWorker = new Map();
     rawPools.forEach((p) => {
@@ -3808,9 +4189,9 @@
     // Card 4: Problem Solvers (grouped per harness with collapsible accordions)
     const tbody = $("ov-workers-tbody");
     if (tbody) {
-      const workers = audit.workers || [];
+      const workers = harnessWorkers;
       if (!workers.length) {
-        tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">No solvers set up yet.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${isFiltered ? `No ${esc(hLabel)} solvers configured.` : "No solvers set up yet."}</td></tr>`;
       } else {
         const rtByWorker = (data.realtime_metrics && data.realtime_metrics.by_worker) || {};
         const isUnconfiguredWorker = (w) =>
@@ -3922,7 +4303,7 @@
             // Respect user turning Auto-Hide off: do not auto-collapse or auto-expand.
           }
 
-          const isCollapsed = state.solverCollapsedHarnesses.has(hk);
+          const isCollapsed = isFiltered ? false : state.solverCollapsedHarnesses.has(hk);
           let groupBadgeHtml = "";
           if (isUnconfiguredGroup) {
             groupBadgeHtml = activeCount > 0
@@ -4316,21 +4697,54 @@
     if (flagsEl) {
       const refresherLastError = Boolean((audit.refresher || {}).last_error);
       const pills = [];
-      (audit.fleet_flags || [])
-        .filter((f) => !isClearFlag(f))
-        .forEach((f) => {
-          const nice = humanizeFleetFlag(f, { allServicesStopped, refresherStopped, refresherLastError });
-          if (nice) {
-            pills.push(
-              `<span class="badge ${esc(nice.cls)}" title="${esc(nice.raw)}">${esc(nice.text)}</span>`
-            );
-          }
+      if (isFiltered) {
+        (audit.fleet_flags || [])
+          .filter((f) => String(f || "").startsWith("SITE_UPLOAD_CAP_BACKOFF"))
+          .forEach((f) => {
+            const nice = humanizeFleetFlag(f, { allServicesStopped, refresherStopped, refresherLastError });
+            if (nice) {
+              pills.push(`<span class="badge ${esc(nice.cls)}" title="${esc(nice.raw)}">${esc(nice.text)}</span>`);
+            }
+          });
+        const flagCounts = new Map();
+        harnessWorkers.forEach((w) => {
+          (w.flags || [])
+            .filter((f) => !isClearFlag(f))
+            .forEach((f) => {
+              const nice = humanizeWorkerFlag(f);
+              if (nice && nice.text) {
+                flagCounts.set(nice.text, (flagCounts.get(nice.text) || 0) + 1);
+              }
+            });
         });
-      if (!pills.length) {
-        flagsEl.innerHTML = allServicesStopped
-          ? `<span class="badge badge-muted">Services stopped — start services when ready</span>`
-          : `<span class="badge badge-ok" title="NO_AUTO_FLAGS">All checks healthy</span>`;
+        flagCounts.forEach((cnt, txt) => {
+          pills.push(`<span class="badge badge-warn">${esc(txt)}${cnt > 1 ? ` (${esc(cnt)})` : ""}</span>`);
+        });
+        if (!pills.length) {
+          pills.push(
+            allServicesStopped
+              ? `<span class="badge badge-muted">Services stopped — start services when ready</span>`
+              : `<span class="badge badge-ok" title="NO_AUTO_FLAGS">All ${esc(hLabel)} checks healthy</span>`
+          );
+        }
       } else {
+        (audit.fleet_flags || [])
+          .filter((f) => !isClearFlag(f))
+          .forEach((f) => {
+            const nice = humanizeFleetFlag(f, { allServicesStopped, refresherStopped, refresherLastError });
+            if (nice) {
+              pills.push(
+                `<span class="badge ${esc(nice.cls)}" title="${esc(nice.raw)}">${esc(nice.text)}</span>`
+              );
+            }
+          });
+        if (!pills.length) {
+          flagsEl.innerHTML = allServicesStopped
+            ? `<span class="badge badge-muted">Services stopped — start services when ready</span>`
+            : `<span class="badge badge-ok" title="NO_AUTO_FLAGS">All checks healthy</span>`;
+        }
+      }
+      if (pills.length) {
         flagsEl.innerHTML = pills.join("");
       }
     }
@@ -4377,123 +4791,145 @@
         const runnerModel = String(runner.model || "");
         const runnerEffort = String(runner.effort || "");
         const majHarness = String((critic && critic.majority_harness) || "");
+        const hCriticCounts = critic && critic.harness_counts && typeof critic.harness_counts === "object"
+          ? critic.harness_counts
+          : {};
+        const hCriticSampledN = isFiltered ? Number(hCriticCounts[activeHarness] || 0) : 0;
+        const hCriticApplies = !isFiltered || !hasVerdict || normHarnessKey(majHarness) === activeHarness || hCriticSampledN > 0;
         const deltaBundles = Number(trig.delta_bundles ?? 0);
         const deltaRescues = Number(trig.delta_rescues ?? 0);
         const activeHr = Number(trig.active_since_last_sec || 0) / 3600;
         const trigDue = Boolean(trig.due);
         const cfgStr = `${cfgModels["claude-code"] || "claude-fable-5-2"}:${cfgEfforts["claude-code"] || "high"}|${cfgModels.codex || "default"}:${cfgEfforts.codex || "high"}|${cfgModels.antigravity || "default"}:${cfgEfforts.antigravity || "high"}`;
         const trigSig = `${deltaBundles}/${th.bundles ?? 50}|${deltaRescues}/${th.rescues ?? 100}|${activeHr.toFixed(1)}/${th.active_hours ?? 2}|${trigDue ? 1 : 0}`;
-        const cSig = `${(critic && critic.ts) || ""}|${ch}|${(critic && critic.pathology) || ""}|${(critic && critic.summary) || ""}|${critic && critic.rescue_bloat ? 1 : 0}|${recs.length}|${bundles.length}|${cRescues.length}|${runnerHarness}:${runnerModel}:${runnerEffort}|${majHarness}|${cfgStr}|${trigSig}`;
+        const cSig = `${activeHarness}|${hCriticApplies ? 1 : 0}|${hCriticSampledN}|${(critic && critic.ts) || ""}|${ch}|${(critic && critic.pathology) || ""}|${(critic && critic.summary) || ""}|${critic && critic.rescue_bloat ? 1 : 0}|${recs.length}|${bundles.length}|${cRescues.length}|${runnerHarness}:${runnerModel}:${runnerEffort}|${majHarness}|${cfgStr}|${trigSig}`;
         const existingDetails = criticStripEl.querySelector("details.critic-details");
         if (existingDetails) {
           state.criticDetailsOpen = Boolean(existingDetails.open);
         }
         criticStripEl.classList.remove("hidden", "is-red", "is-yellow", "is-green", "is-pending");
         criticStripEl.classList.add(
-          ch === "GREEN" ? "is-green" : ch === "YELLOW" ? "is-yellow" : ch === "RED" ? "is-red" : "is-pending"
+          !hCriticApplies
+            ? "is-pending"
+            : ch === "GREEN" ? "is-green" : ch === "YELLOW" ? "is-yellow" : ch === "RED" ? "is-red" : "is-pending"
         );
         const ageSec = hasVerdict && critic.ts_epoch ? Math.max(0, Date.now() / 1000 - Number(critic.ts_epoch)) : null;
         const ageTxt = ageSec !== null && Number.isFinite(ageSec) ? `${fmtSec(ageSec)} ago` : "";
         if (cSig !== state.criticStripSig) {
-          const badgeCls =
-            ch === "GREEN" ? "badge-ok" : ch === "YELLOW" ? "badge-warn" : ch === "RED" ? "badge-err" : "badge-muted";
-          const badgeLabel = hasVerdict ? `Blind Critic: ${ch}` : "Blind Critic: Awaiting Audit";
-          const badPct = Math.round(Number(cm.weighted_bad_submit_rate || 0) * 100);
-          const closedBadPct = Math.round(Number(cm.closed_stratum_bad_rate || 0) * 100);
-          const unclosedBadPct = Math.round(Number(cm.unclosed_stratum_bad_rate || 0) * 100);
-          const deadPct = Math.round(Number(cm.weighted_dead_end_rate || 0) * 100);
-          const noisePct = Math.round(Number(cm.rescue_noise_rate || 0) * 100);
-          const bloatBadge =
-            hasVerdict && critic.rescue_bloat
-              ? ` <span class="badge badge-warn">Rescue bloat</span>`
-              : "";
-          const dueBadge = trigDue ? ` <span class="badge badge-warn">Due now</span>` : "";
-          const runnerBits = [];
-          if (hasVerdict) {
-            const rParts = [];
-            if (runnerHarness) rParts.push(harnessLabel(runnerHarness));
-            if (runnerModel || runnerEffort) rParts.push(`${runnerModel || "default"} (${runnerEffort || "high"})`);
-            if (ageTxt) rParts.push(`<span class="js-critic-age">${esc(ageTxt)}</span>`);
-            if (rParts.length) {
-              const majTxt = majHarness ? ` · audited majority: ${esc(harnessLabel(majHarness))}` : "";
-              runnerBits.push(`<span><strong>Last run:</strong> ${rParts.map((p) => (p.startsWith("<span") ? p : esc(p))).join(" · ")}${majTxt}</span>`);
-            }
-          }
           const cfgTxt = `Claude → ${cfgModels["claude-code"] || "claude-fable-5-2"} (${cfgEfforts["claude-code"] || "high"}) · Codex → ${cfgModels.codex || "default"} (${cfgEfforts.codex || "high"}) · Antigravity → ${cfgModels.antigravity || "default"} (${cfgEfforts.antigravity || "high"})`;
-          runnerBits.push(`<span><strong>Configured (opposite-harness):</strong> <span class="mono">${esc(cfgTxt)}</span></span>`);
-          const windowSub = hasVerdict
-            ? `${Number(mix.closed_roots || 0)} roots · ${Number(mix.closed_leaves_and_subtrees || 0)} closed · ${Number(mix.unclosed_reductions || 0)} unclosed`
-            : "Awaiting first sample";
-          const metricsGridHtml = `<div class="critic-metrics-grid">
-              <div class="critic-metric-cell">
-                <span class="critic-metric-lbl">Weighted Bad</span>
-                <span class="critic-metric-val mono">${hasVerdict ? `${esc(badPct)}%` : "--"}</span>
-                <span class="critic-metric-sub">${hasVerdict ? `closed ${esc(closedBadPct)}% · unclosed ${esc(unclosedBadPct)}%` : "No verdict yet"}</span>
+          if (isFiltered && hasVerdict && !hCriticApplies) {
+            criticStripEl.innerHTML = `<div class="critic-strip-head">
+                <div class="critic-strip-title">
+                  <span class="badge badge-muted">Blind Critic: No ${esc(hLabel)} sample</span>
+                  <span class="small muted">Latest Blind Critic audit sampled ${esc(harnessLabel(majHarness) || "another harness")}${ageTxt ? ` (<span class="js-critic-age">${esc(ageTxt)}</span>)` : ""} — 0 ${esc(hLabel)} bundles in sample</span>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs js-open-overseer-settings">Configure</button>
               </div>
-              <div class="critic-metric-cell">
-                <span class="critic-metric-lbl">Dead-End Rate</span>
-                <span class="critic-metric-val mono">${hasVerdict ? `${esc(deadPct)}%` : "--"}</span>
-                <span class="critic-metric-sub">${hasVerdict ? `rescue noise ${esc(noisePct)}%` : "No verdict yet"}</span>
+              <div class="critic-runner-row"><span><strong>Configured (opposite-harness):</strong> <span class="mono">${esc(cfgTxt)}</span></span></div>`;
+            state.criticStripSig = cSig;
+          } else {
+            const badgeCls =
+              ch === "GREEN" ? "badge-ok" : ch === "YELLOW" ? "badge-warn" : ch === "RED" ? "badge-err" : "badge-muted";
+            const badgeLabel = hasVerdict ? `Blind Critic: ${ch}` : "Blind Critic: Awaiting Audit";
+            const badPct = Math.round(Number(cm.weighted_bad_submit_rate || 0) * 100);
+            const closedBadPct = Math.round(Number(cm.closed_stratum_bad_rate || 0) * 100);
+            const unclosedBadPct = Math.round(Number(cm.unclosed_stratum_bad_rate || 0) * 100);
+            const deadPct = Math.round(Number(cm.weighted_dead_end_rate || 0) * 100);
+            const noisePct = Math.round(Number(cm.rescue_noise_rate || 0) * 100);
+            const bloatBadge =
+              hasVerdict && critic.rescue_bloat
+                ? ` <span class="badge badge-warn">Rescue bloat</span>`
+                : "";
+            const dueBadge = trigDue ? ` <span class="badge badge-warn">Due now</span>` : "";
+            const runnerBits = [];
+            if (hasVerdict) {
+              const rParts = [];
+              if (runnerHarness) rParts.push(harnessLabel(runnerHarness));
+              if (runnerModel || runnerEffort) rParts.push(`${runnerModel || "default"} (${runnerEffort || "high"})`);
+              if (ageTxt) rParts.push(`<span class="js-critic-age">${esc(ageTxt)}</span>`);
+              if (rParts.length) {
+                const majTxt = majHarness ? ` · audited majority: ${esc(harnessLabel(majHarness))}` : "";
+                const sampleShareTxt = isFiltered && hCriticSampledN > 0
+                  ? ` · Sampled ${esc(hCriticSampledN)}/${esc(bundles.length)} ${esc(hLabel)} bundles`
+                  : "";
+                runnerBits.push(`<span><strong>Last run:</strong> ${rParts.map((p) => (p.startsWith("<span") ? p : esc(p))).join(" · ")}${majTxt}${sampleShareTxt}</span>`);
+              }
+            }
+            runnerBits.push(`<span><strong>Configured (opposite-harness):</strong> <span class="mono">${esc(cfgTxt)}</span></span>`);
+            const windowSub = hasVerdict
+              ? `${Number(mix.closed_roots || 0)} roots · ${Number(mix.closed_leaves_and_subtrees || 0)} closed · ${Number(mix.unclosed_reductions || 0)} unclosed`
+              : "Awaiting first sample";
+            const metricsGridHtml = `<div class="critic-metrics-grid">
+                <div class="critic-metric-cell">
+                  <span class="critic-metric-lbl">Weighted Bad</span>
+                  <span class="critic-metric-val mono">${hasVerdict ? `${esc(badPct)}%` : "--"}</span>
+                  <span class="critic-metric-sub">${hasVerdict ? `closed ${esc(closedBadPct)}% · unclosed ${esc(unclosedBadPct)}%` : "No verdict yet"}</span>
+                </div>
+                <div class="critic-metric-cell">
+                  <span class="critic-metric-lbl">Dead-End Rate</span>
+                  <span class="critic-metric-val mono">${hasVerdict ? `${esc(deadPct)}%` : "--"}</span>
+                  <span class="critic-metric-sub">${hasVerdict ? `rescue noise ${esc(noisePct)}%` : "No verdict yet"}</span>
+                </div>
+                <div class="critic-metric-cell">
+                  <span class="critic-metric-lbl">Sampled Window</span>
+                  <span class="critic-metric-val mono">${hasVerdict ? `${esc(bundles.length)}b / ${esc(cRescues.length)}r` : "--"}</span>
+                  <span class="critic-metric-sub">${esc(windowSub)}</span>
+                </div>
+                <div class="critic-metric-cell">
+                  <span class="critic-metric-lbl">Next Audit Trigger</span>
+                  <span class="critic-metric-val mono">${esc(deltaBundles)}/${esc(th.bundles ?? 50)}b · ${esc(deltaRescues)}/${esc(th.rescues ?? 100)}r</span>
+                  <span class="critic-metric-sub">${esc(activeHr.toFixed(1))}/${esc(th.active_hours ?? 2)}h active${dueBadge}</span>
+                </div>
+              </div>`;
+            const recsHtml = recs.length
+              ? `<div class="critic-section-lbl">Recommendations</div><ul class="critic-list">${recs
+                  .map((r) => `<li>${esc(String(r))}</li>`)
+                  .join("")}</ul>`
+              : "";
+            const bundlesHtml = bundles.length
+              ? `<div class="critic-section-lbl">Sampled Bundles (${esc(bundles.length)})</div><div class="critic-list">${bundles
+                  .map(
+                    (b) =>
+                      `<div class="critic-item"><span class="mono">${esc(b.problem || b.id || "")}</span> <span class="badge badge-muted">${esc(b.label || "")}</span><div class="small muted">${esc(b.reason || "")}</div></div>`
+                  )
+                  .join("")}</div>`
+              : "";
+            const rescHtml = cRescues.length
+              ? `<div class="critic-section-lbl">Sampled Rescues (${esc(cRescues.length)})</div><div class="critic-list">${cRescues
+                  .map(
+                    (r) =>
+                      `<div class="critic-item"><span class="mono">${esc(r.problem || r.id || "")}</span> <span class="badge badge-muted">${esc(r.label || "")}</span><div class="small muted">${esc(r.reason || "")}</div></div>`
+                  )
+                  .join("")}</div>`
+              : "";
+            const detailsHtml = recsHtml || bundlesHtml || rescHtml
+              ? `<details class="critic-details"${state.criticDetailsOpen ? " open" : ""}>
+                  <summary>Recommendations (${esc(recs.length)}) &amp; Sampled Items (${esc(bundles.length)} bundles, ${esc(cRescues.length)} rescues)</summary>
+                  <div class="critic-details-body">${recsHtml}${bundlesHtml}${rescHtml}</div>
+                </details>`
+              : "";
+            const summaryTxt = hasVerdict && critic.summary
+              ? critic.summary
+              : `Independent blind audit runs automatically every ${th.bundles ?? 50} bundles, ${th.rescues ?? 100} rescues, or ${th.active_hours ?? 2} active hours using the opposite harness.`;
+            criticStripEl.innerHTML = `<div class="critic-strip-head">
+                <div class="critic-strip-title">
+                  <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
+                  ${hasVerdict && critic.pathology && critic.pathology !== "none" ? `<strong>${esc(critic.pathology)}</strong>` : ""}${bloatBadge}
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs js-open-overseer-settings">Configure</button>
               </div>
-              <div class="critic-metric-cell">
-                <span class="critic-metric-lbl">Sampled Window</span>
-                <span class="critic-metric-val mono">${hasVerdict ? `${esc(bundles.length)}b / ${esc(cRescues.length)}r` : "--"}</span>
-                <span class="critic-metric-sub">${esc(windowSub)}</span>
-              </div>
-              <div class="critic-metric-cell">
-                <span class="critic-metric-lbl">Next Audit Trigger</span>
-                <span class="critic-metric-val mono">${esc(deltaBundles)}/${esc(th.bundles ?? 50)}b · ${esc(deltaRescues)}/${esc(th.rescues ?? 100)}r</span>
-                <span class="critic-metric-sub">${esc(activeHr.toFixed(1))}/${esc(th.active_hours ?? 2)}h active${dueBadge}</span>
-              </div>
-            </div>`;
-          const recsHtml = recs.length
-            ? `<div class="critic-section-lbl">Recommendations</div><ul class="critic-list">${recs
-                .map((r) => `<li>${esc(String(r))}</li>`)
-                .join("")}</ul>`
-            : "";
-          const bundlesHtml = bundles.length
-            ? `<div class="critic-section-lbl">Sampled Bundles (${esc(bundles.length)})</div><div class="critic-list">${bundles
-                .map(
-                  (b) =>
-                    `<div class="critic-item"><span class="mono">${esc(b.problem || b.id || "")}</span> <span class="badge badge-muted">${esc(b.label || "")}</span><div class="small muted">${esc(b.reason || "")}</div></div>`
-                )
-                .join("")}</div>`
-            : "";
-          const rescHtml = cRescues.length
-            ? `<div class="critic-section-lbl">Sampled Rescues (${esc(cRescues.length)})</div><div class="critic-list">${cRescues
-                .map(
-                  (r) =>
-                    `<div class="critic-item"><span class="mono">${esc(r.problem || r.id || "")}</span> <span class="badge badge-muted">${esc(r.label || "")}</span><div class="small muted">${esc(r.reason || "")}</div></div>`
-                )
-                .join("")}</div>`
-            : "";
-          const detailsHtml = recsHtml || bundlesHtml || rescHtml
-            ? `<details class="critic-details"${state.criticDetailsOpen ? " open" : ""}>
-                <summary>Recommendations (${esc(recs.length)}) &amp; Sampled Items (${esc(bundles.length)} bundles, ${esc(cRescues.length)} rescues)</summary>
-                <div class="critic-details-body">${recsHtml}${bundlesHtml}${rescHtml}</div>
-              </details>`
-            : "";
-          const summaryTxt = hasVerdict && critic.summary
-            ? critic.summary
-            : `Independent blind audit runs automatically every ${th.bundles ?? 50} bundles, ${th.rescues ?? 100} rescues, or ${th.active_hours ?? 2} active hours using the opposite harness.`;
-          criticStripEl.innerHTML = `<div class="critic-strip-head">
-              <div class="critic-strip-title">
-                <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
-                ${hasVerdict && critic.pathology && critic.pathology !== "none" ? `<strong>${esc(critic.pathology)}</strong>` : ""}${bloatBadge}
-              </div>
-              <button type="button" class="btn btn-ghost btn-xs js-open-overseer-settings">Configure</button>
-            </div>
-            <div class="critic-runner-row">${runnerBits.join("")}</div>
-            ${metricsGridHtml}
-            <p class="critic-strip-summary">${esc(summaryTxt)}</p>
-            ${detailsHtml}`;
-          const newDetails = criticStripEl.querySelector("details.critic-details");
-          if (newDetails) {
-            newDetails.addEventListener("toggle", () => {
-              state.criticDetailsOpen = Boolean(newDetails.open);
-            });
+              <div class="critic-runner-row">${runnerBits.join("")}</div>
+              ${metricsGridHtml}
+              <p class="critic-strip-summary">${esc(summaryTxt)}</p>
+              ${detailsHtml}`;
+            const newDetails = criticStripEl.querySelector("details.critic-details");
+            if (newDetails) {
+              newDetails.addEventListener("toggle", () => {
+                state.criticDetailsOpen = Boolean(newDetails.open);
+              });
+            }
+            state.criticStripSig = cSig;
           }
-          state.criticStripSig = cSig;
         } else if (ageTxt) {
           const ageEl = criticStripEl.querySelector(".js-critic-age");
           if (ageEl) ageEl.textContent = ageTxt;
@@ -4503,7 +4939,22 @@
 
     const feedEl = $("ov-overseer-feed") || $("ov-feed-list");
     if (feedEl) {
-      const feed = (data.feed || []).filter((ev) => {
+      const feedSource = isFiltered
+        ? (data.feed_by_harness && Array.isArray(data.feed_by_harness[activeHarness])
+            ? data.feed_by_harness[activeHarness]
+            : (data.feed || []).filter((ev) => {
+                if (!ev) return false;
+                const wMatch = ["worker", "target_worker", "source_worker"].some((fk) => {
+                  const wk = normWorkerKey(ev[fk]);
+                  return wk && harnessWorkerIds.has(wk);
+                });
+                if (wMatch) return true;
+                const ep = String(ev.pool || "").trim().toLowerCase();
+                if (ep && harnessPoolNames.has(ep)) return true;
+                return normHarnessKey(ev.harness) === activeHarness;
+              }))
+        : (data.feed || []);
+      const feed = feedSource.filter((ev) => {
         if (!ev) return false;
         if (
           (ev.kind === "prune_scratch" || ev.kind === "prune_artifacts") &&
@@ -4515,7 +4966,7 @@
         return true;
       });
       if (!feed.length) {
-        feedEl.innerHTML = `<div class="feed-item"><span class="muted">No recent activity yet.</span></div>`;
+        feedEl.innerHTML = `<div class="feed-item"><span class="muted">${isFiltered ? `No recent ${esc(hLabel)} activity yet.` : "No recent activity yet."}</span></div>`;
       } else {
         feedEl.innerHTML = feed
           .slice(0, 20)
@@ -4533,9 +4984,17 @@
 
     const resEl = $("ov-results-list");
     if (resEl) {
-      const results = data.recent_results || [];
+      const results = isFiltered
+        ? (data.recent_results_by_harness && Array.isArray(data.recent_results_by_harness[activeHarness])
+            ? data.recent_results_by_harness[activeHarness]
+            : (data.recent_results || []).filter((r) => {
+                if (!r) return false;
+                const wk = normWorkerKey(r.worker);
+                return Boolean(wk && harnessWorkerIds.has(wk));
+              }))
+        : (data.recent_results || []);
       if (!results.length) {
-        resEl.innerHTML = `<div class="feed-item"><span class="muted">No proofs submitted yet.</span></div>`;
+        resEl.innerHTML = `<div class="feed-item"><span class="muted">${isFiltered ? `No recent ${esc(hLabel)} uploads yet.` : "No proofs submitted yet."}</span></div>`;
       } else {
         resEl.innerHTML = results
           .slice(0, 20)
@@ -6025,9 +6484,19 @@
   }
 
   function resolveGutterGroups(data) {
+    const activeHarness = resolveActiveHarnessView(data);
+    const isFiltered = activeHarness !== "all";
     const feeds = data && data.feeds && typeof data.feeds === "object" ? data.feeds : {};
-    const ovItems = sortFeedEntries(Array.isArray(feeds.overseers) ? feeds.overseers : [], "harness");
-    const svItems = sortFeedEntries(Array.isArray(feeds.solvers) ? feeds.solvers : [], "harness");
+    const ovRaw = Array.isArray(feeds.overseers) ? feeds.overseers : [];
+    const svRaw = Array.isArray(feeds.solvers) ? feeds.solvers : [];
+    const ovItems = sortFeedEntries(
+      isFiltered ? ovRaw.filter((it) => it && normHarnessKey(it.harness) === activeHarness) : ovRaw,
+      "harness"
+    );
+    const svItems = sortFeedEntries(
+      isFiltered ? svRaw.filter((it) => it && normHarnessKey(it.harness) === activeHarness) : svRaw,
+      "harness"
+    );
 
     const allGroups = new Map();
     const addItems = (items, kind) => {
@@ -7590,9 +8059,14 @@
       const groupKeys = groups.map((grp) => grp.key);
       return { items, groups, groupKeys, sortMode };
     }
-    const items = isLeft
+    const activeHarness = resolveActiveHarnessView(data);
+    const isFiltered = activeHarness !== "all";
+    const itemsRaw = isLeft
       ? (Array.isArray(feeds.overseers) ? feeds.overseers : [])
       : (Array.isArray(feeds.solvers) ? feeds.solvers : []);
+    const items = isFiltered
+      ? itemsRaw.filter((it) => it && normHarnessKey(it.harness) === activeHarness)
+      : itemsRaw;
     const groupKeys = sortMode === "harness"
       ? Array.from(new Set(items.map((it) => `${isLeft ? "overseer" : "solver"}:${String(it.harness || "generic-mcp")}`)))
       : [];
@@ -17391,7 +17865,39 @@
       closePaletteMenu();
     });
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape") closePaletteMenu();
+      if (ev.key === "Escape") {
+        closePaletteMenu();
+        closeHarnessViewMenu();
+      }
+    });
+
+    const hvBtn = $("btn-harness-view");
+    if (hvBtn) {
+      hvBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closePaletteMenu();
+        toggleHarnessViewMenu();
+      });
+    }
+    const hvMenu = $("harness-view-menu");
+    if (hvMenu) {
+      hvMenu.addEventListener("click", (ev) => {
+        const opt = ev.target && typeof ev.target.closest === "function"
+          ? ev.target.closest(".js-harness-view-opt[data-harness]")
+          : null;
+        if (!opt) return;
+        ev.stopPropagation();
+        const hk = opt.getAttribute("data-harness") || "all";
+        setOverviewHarnessView(hk, { persist: true, switchToOverview: true });
+        closeHarnessViewMenu();
+      });
+    }
+    document.addEventListener("click", (ev) => {
+      const wrap = $("harness-view-wrap");
+      const menu = $("harness-view-menu");
+      if (!menu || menu.classList.contains("hidden")) return;
+      if (wrap && ev.target && typeof wrap.contains === "function" && wrap.contains(ev.target)) return;
+      closeHarnessViewMenu();
     });
 
     const contrastBtn = $("btn-contrast-toggle");
@@ -20409,6 +20915,8 @@
       consumeBootstrapHash,
       pollProvisionJob,
       renderOverview,
+      setOverviewHarnessView,
+      getConfiguredHarnesses,
       clearBootPending,
       syncOverviewWideLayout,
       tryHydrateCachedOverview,

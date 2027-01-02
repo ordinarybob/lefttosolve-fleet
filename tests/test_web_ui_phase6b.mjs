@@ -3924,6 +3924,7 @@ test("Save Layout button sits left of Reset Layout, saves preference, and Reset 
 
   const posted = [];
   const sb = makeSandbox({
+    authToken: "tok-harness",
     prefillElements: [
       ["ov-live-content", "div"],
       ["ov-center-deck", "div"],
@@ -4384,4 +4385,262 @@ test("Proofs, Background Services, Health & Blind Critic, Recent Activity, and R
   assert.equal(w.uploads.h, w.activity.h);
   assert.equal(w.uploads.x, w.activity.x + w.activity.w + 12);
   assert.equal(w.uploads.x + w.uploads.w, 1996);
+});
+
+test("Harness View dropdown scopes Overview windows, metrics, feeds, and persists selection", async () => {
+  const indexHtml = fs.readFileSync(path.join(path.dirname(APP_JS_PATH), "index.html"), "utf8");
+  const hvIdx = indexHtml.indexOf('id="harness-view-wrap"');
+  const stIdx = indexHtml.indexOf('id="topbar-status"');
+  assert.ok(hvIdx > 0 && stIdx > hvIdx, "harness-view-wrap must appear before topbar-status");
+  assert.match(indexHtml, /id="btn-harness-view"/);
+  assert.match(indexHtml, /id="harness-view-menu"/);
+  assert.match(indexHtml, /id="ov-hero-internal-title"/);
+
+  const posted = [];
+  const sb = makeSandbox({
+    authToken: "tok-harness",
+    prefillElements: [
+      ["harness-view-wrap", "div"],
+      ["btn-harness-view", "button"],
+      ["harness-view-dot", "span"],
+      ["harness-view-label", "span"],
+      ["harness-view-menu", "div"],
+      ["ov-live-content", "div"],
+      ["ov-hero-internal", "article"],
+      ["ov-hero-internal-title", "h2"],
+      ["ov-hero-external", "article"],
+      ["ov-card-services", "article"],
+      ["ov-card-pools", "article"],
+      ["ov-pools-list", "div"],
+      ["ov-rt-sub", "span"],
+      ["ov-solves-total", "span"],
+      ["ov-local-proofs-sub", "span"],
+      ["ov-solves-1h", "span"],
+      ["ov-checks-1h", "span"],
+      ["ov-closing-rate-sub", "span"],
+      ["ov-local-active", "span"],
+      ["ov-local-queue-sub", "span"],
+      ["ov-quality-val", "span"],
+      ["ov-quality-sec", "span"],
+      ["ov-quality-sub", "span"],
+      ["ov-slots-text", "span"],
+      ["ov-slot-pips", "div"],
+      ["ov-slot-chips", "div"],
+      ["ov-slot-queue", "span"],
+      ["ov-ho-done", "span"],
+      ["ov-ho-pending", "span"],
+      ["ov-ho-proc", "span"],
+      ["ov-ho-raced", "span"],
+      ["ov-ho-failed", "span"],
+      ["ov-site-receipts", "span"],
+      ["ov-site-rejected", "span"],
+      ["ov-batch-queue", "span"],
+      ["ov-workers-tbody", "tbody"],
+      ["ov-fleet-flags", "div"],
+      ["ov-critic-strip", "div"],
+      ["ov-feed-list", "div"],
+      ["ov-results-list", "div"],
+      ["ov-overseer-feeds-list", "div"],
+      ["ov-solver-feeds-list", "div"],
+      ["ov-overseer-feed-count", "span"],
+      ["ov-solver-feed-count", "span"],
+      ["ov-live-status-banner", "div"],
+      ["ov-live-status-title", "strong"],
+      ["ov-live-status-detail", "span"],
+    ],
+    fetchImpl: async (url, opts = {}) => {
+      if (String(url).includes("/api/ui-prefs") && opts.method === "POST") {
+        const body = JSON.parse(opts.body || "{}");
+        posted.push(body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, ui_prefs: body }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  });
+
+  const ovData = {
+    has_config: true,
+    initialized: true,
+    pools: [
+      { name: "default", harness: "codex", mode: "cli_dispatch", workers: 2, worker_names: ["a", "b"], running_count: 2 },
+      { name: "antigravity", harness: "antigravity", mode: "cli_dispatch", workers: 1, worker_names: ["y"], running_count: 1 },
+    ],
+    overseers_runtime: {
+      overseers: [
+        { harness: "codex", running: true, model: "gpt-6.3-astra", effort: "xhigh" },
+        { harness: "antigravity", running: true, model: "gemini-4-carbon", effort: "high" },
+      ],
+    },
+    compile_gate: {
+      active_count: 2,
+      max_slots: 10,
+      source: "remote",
+      active_slots: [
+        { worker: "a", label: "solver-a: Alpha.lean", age_sec: 12 },
+        { worker: "y", label: "solver-y: Beta.lean", age_sec: 9 },
+      ],
+      waiting_tickets: [],
+    },
+    verified_solves_per_hour: {
+      fleet: { closing_total: 90, direct_roots_total: 6, closed_steps_total: 84, queued_verified_total: 5, closing_1h: 6, closing_4h: 8, closing_24h: 12 },
+      by_harness: {
+        codex: { total: 70, closing_total: 50, direct_roots_total: 4, closed_steps_total: 46, queued_verified_total: 3, unclosed_partial_total: 10, closing_1h: 4.5, closing_4h: 5.5, closing_24h: 7.0, effective_closing_1h: 7.5, effective_closing_4h: 6.2, effective_closing_24h: 7.1 },
+        antigravity: { total: 20, closing_total: 40, direct_roots_total: 2, closed_steps_total: 38, queued_verified_total: 2, unclosed_partial_total: 0, closing_1h: 1.5, closing_4h: 2.5, closing_24h: 5.0, effective_closing_1h: 2.5, effective_closing_4h: 2.7, effective_closing_24h: 5.1 },
+      },
+    },
+    realtime_metrics: {
+      closing_total: 90,
+      direct_roots_total: 6,
+      closed_steps_total: 84,
+      queued_verified_total: 5,
+      solves_per_hour: { "1h": 6, "4h": 8, "24h": 12 },
+      closing_solves_per_hour: { "1h": 6, "4h": 8, "24h": 12 },
+      active_solvers_count: 3,
+      configured_workers_count: 3,
+      active_claims_count: 3,
+      local_queue_count: 5,
+      checks_1h: 100,
+      checks_pass_1h: 55,
+      rescue_summary: {
+        open: 12,
+        cap: 150,
+        hydrated_6h: 4,
+        closed_6h: 1,
+        by_harness: {
+          codex: { open: 9, created_6h: 3, hydrated_6h: 3, closed_6h: 1 },
+          antigravity: { open: 3, created_6h: 1, hydrated_6h: 1, closed_6h: 0 },
+        },
+      },
+      conversion_6h: {
+        claims: 20,
+        solves: 5,
+        conversion_rate: 0.25,
+        by_harness: {
+          codex: { claims: 10, solves: 4, conversion_rate: 0.4, rescues: { created: 3, hydrated: 3, solves: 1 } },
+          antigravity: { claims: 10, solves: 1, conversion_rate: 0.1, rescues: { created: 1, hydrated: 1, solves: 0 } },
+        },
+      },
+    },
+    audit: {
+      daemons: { running_count: 9, expected_count: 9, daemons: [] },
+      submitter: {
+        handoff: {
+          done: 200,
+          pending: 1,
+          processing: 2,
+          raced: 8,
+          failed: 3,
+          by_harness: {
+            codex: { done: 150, done_proofs: 210, pending: 1, processing: 1, raced: 6, failed: 2 },
+            antigravity: { done: 50, done_proofs: 60, pending: 0, processing: 1, raced: 2, failed: 1 },
+          },
+        },
+        batch: { site_receipts: 120, site_proof_receipts: 120, site_rejected: 0, queue: 5, sending: 2 },
+      },
+      fleet_flags: ["LOW_CONVERSION_COLLAPSE (x)", "SITE_UPLOAD_CAP_BACKOFF (5 waiting)"],
+      step_back_critic: {
+        health: "RED",
+        majority_harness: "codex",
+        harness_counts: { codex: 6, antigravity: 0 },
+        pathology: "Open-tail split",
+        summary: "Codex sample summary",
+        ts: "2027-01-01T00:00:00Z",
+        ts_epoch: Math.floor(Date.now() / 1000) - 60,
+        metrics: { weighted_bad_submit_rate: 0.6 },
+        window_mix: { closed_roots: 1, closed_leaves_and_subtrees: 5, unclosed_reductions: 0 },
+        bundles: [{ id: "b1", problem: "p1", label: "bad", reason: "r" }],
+        rescues: [],
+        recommended_adjustments: [],
+        runner: { harness: "claude-code", model: "claude-fable-5-2", effort: "xhigh" },
+      },
+      workers: [
+        { worker: "a", harness: "codex", pool: "default", state: "WORKING", active_claims: [{ problem: "CodexProb", age_min: 3 }], flags: ["HIGH_COMPILE_RETRY_BURN (9 failed compiles)"], window_stats: { checks_1h: 40, checks_pass_1h: 22 } },
+        { worker: "b", harness: "codex", pool: "default", state: "WORKING", active_claims: [{ problem: "CodexProb2", age_min: 4 }], flags: ["NO_AUTO_FLAGS"], window_stats: { checks_1h: 30, checks_pass_1h: 18 } },
+        { worker: "y", harness: "antigravity", pool: "antigravity", state: "WORKING", active_claims: [{ problem: "AgyProb", age_min: 5 }], flags: ["NO_AUTO_FLAGS"], window_stats: { checks_1h: 30, checks_pass_1h: 15 } },
+      ],
+    },
+    feed: [
+      { kind: "claim", worker: "a", problem: "CodexProb", ts: "2027-01-01T00:00:00Z" },
+      { kind: "claim", worker: "y", problem: "AgyProb", ts: "2027-01-01T00:00:01Z" },
+    ],
+    feed_by_harness: {
+      codex: [{ kind: "claim", worker: "a", problem: "CodexProb", ts: "2027-01-01T00:00:00Z" }],
+      antigravity: [{ kind: "claim", worker: "y", problem: "AgyProb", ts: "2027-01-01T00:00:01Z" }],
+    },
+    recent_results: [
+      { event: "submit_ok", worker: "solver-a", problem: "CodexProb", ts: "2027-01-01T00:00:00Z" },
+      { event: "submit_ok", worker: "solver-y", problem: "AgyProb", ts: "2027-01-01T00:00:01Z" },
+    ],
+    recent_results_by_harness: {
+      codex: [{ event: "submit_ok", worker: "solver-a", problem: "CodexProb", ts: "2027-01-01T00:00:00Z" }],
+      antigravity: [{ event: "submit_ok", worker: "solver-y", problem: "AgyProb", ts: "2027-01-01T00:00:01Z" }],
+    },
+    feeds: {
+      overseers: [
+        { id: "overseer:codex", harness: "codex", label: "Codex Overseer", events: [] },
+        { id: "overseer:antigravity", harness: "antigravity", label: "Antigravity (agy) Overseer", events: [] },
+      ],
+      solvers: [
+        { id: "solver:a", harness: "codex", worker: "a", label: "solver-a", events: [] },
+        { id: "solver:y", harness: "antigravity", worker: "y", label: "solver-y", events: [] },
+      ],
+    },
+  };
+
+  sb.exports.state.overview = ovData;
+  sb.exports.renderOverview(ovData);
+  const menuHtml = sb.document.getElementById("harness-view-menu").innerHTML;
+  assert.match(menuHtml, /data-harness="all"/);
+  assert.match(menuHtml, /data-harness="codex"/);
+  assert.match(menuHtml, /data-harness="antigravity"/);
+  assert.doesNotMatch(menuHtml, /data-harness="claude-code"/);
+  assert.equal(sb.document.getElementById("ov-hero-external").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("ov-card-services").classList.contains("hidden"), false);
+
+  // Switch to codex
+  sb.exports.setOverviewHarnessView("codex", { persist: true });
+  assert.equal(posted.some((p) => p.overview_harness_view === "codex"), true);
+  assert.equal(sb.document.getElementById("ov-live-content").classList.contains("is-harness-filtered"), true);
+  assert.equal(sb.document.getElementById("ov-hero-external").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("ov-card-services").classList.contains("hidden"), true);
+  assert.equal(sb.document.getElementById("ov-card-pools").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("ov-hero-internal-title").textContent, "Codex Fleet");
+  assert.equal(sb.document.getElementById("ov-solves-total").textContent, "50");
+  assert.match(sb.document.getElementById("ov-local-proofs-sub").textContent, /4 direct roots · 46 closed steps/);
+  assert.equal(sb.document.getElementById("ov-checks-1h").textContent, "70 checks/hr");
+  assert.equal(sb.document.getElementById("ov-local-active").textContent, "2 / 2 active");
+  assert.match(sb.document.getElementById("ov-local-queue-sub").textContent, /9\/150 rescues/);
+  assert.equal(sb.document.getElementById("ov-ho-done").textContent, "150");
+  assert.match(sb.document.getElementById("ov-slots-text").textContent, /1 \/ 10 active \(remote · Codex\)/);
+  assert.match(sb.document.getElementById("ov-slot-chips").innerHTML, /Alpha\.lean/);
+  assert.doesNotMatch(sb.document.getElementById("ov-slot-chips").innerHTML, /Beta\.lean/);
+  assert.match(sb.document.getElementById("ov-workers-tbody").innerHTML, /solver-a/);
+  assert.doesNotMatch(sb.document.getElementById("ov-workers-tbody").innerHTML, /solver-y/);
+  assert.match(sb.document.getElementById("ov-feed-list").innerHTML, /CodexProb/);
+  assert.doesNotMatch(sb.document.getElementById("ov-feed-list").innerHTML, /AgyProb/);
+  assert.match(sb.document.getElementById("ov-results-list").innerHTML, /CodexProb/);
+  assert.doesNotMatch(sb.document.getElementById("ov-results-list").innerHTML, /AgyProb/);
+  assert.match(sb.document.getElementById("ov-critic-strip").innerHTML, /Blind Critic: RED/);
+  assert.match(sb.document.getElementById("ov-overseer-feeds-list").innerHTML, /overseer:codex/);
+  assert.doesNotMatch(sb.document.getElementById("ov-overseer-feeds-list").innerHTML, /overseer:antigravity/);
+  assert.match(sb.document.getElementById("ov-solver-feeds-list").innerHTML, /solver:a/);
+  assert.doesNotMatch(sb.document.getElementById("ov-solver-feeds-list").innerHTML, /solver:y/);
+
+  // Switch to antigravity: Critic strip shows no-sample notice instead of Codex verdict
+  sb.exports.setOverviewHarnessView("antigravity", { persist: false });
+  assert.match(sb.document.getElementById("ov-critic-strip").innerHTML, /Blind Critic: No Antigravity \(agy\) sample/);
+  assert.equal(sb.document.getElementById("ov-quality-val").textContent, "10.0%");
+
+  // Switch back to all: restores full fleet windows and original data intact
+  sb.exports.setOverviewHarnessView("all", { persist: false });
+  assert.equal(sb.document.getElementById("ov-hero-external").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("ov-card-services").classList.contains("hidden"), false);
+  assert.equal(sb.document.getElementById("ov-solves-total").textContent, "90");
+  assert.equal(sb.document.getElementById("ov-rt-sub").textContent, "Closed-only pipeline");
+
+  // Removed harness automatically falls back to "all"
+  sb.exports.state.overviewHarnessView = "claude-code";
+  sb.exports.renderOverview(ovData);
+  assert.equal(sb.document.getElementById("harness-view-label").textContent, "Harness View: All");
+  assert.equal(sb.document.getElementById("ov-hero-external").classList.contains("hidden"), false);
 });

@@ -1112,6 +1112,68 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                     {"services": True, "activity": False, "uploads": True},
                 )
 
+                for valid_hv in ("all", "codex", "claude-code", "antigravity"):
+                    hv_res = svc.save_ui_prefs({"overview_harness_view": valid_hv.upper()})
+                    self.assertTrue(hv_res["ok"])
+                    self.assertEqual(hv_res["ui_prefs"]["overview_harness_view"], valid_hv)
+                bad_hv_res = svc.save_ui_prefs({"overview_harness_view": "../bad"})
+                self.assertTrue(bad_hv_res["ok"])
+                self.assertEqual(bad_hv_res["ui_prefs"]["overview_harness_view"], "antigravity")
+
+    def test_per_harness_telemetry_slices(self) -> None:
+        import time
+        from lts_fleet.overseer import (
+            _compute_conversion_telemetry,
+            _submitter_summary,
+            compute_verified_solves_per_hour,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_cfg(root)
+            cfg.data["pools"] = [
+                {"name": "default", "harness": "codex", "worker_names": ["a", "b"], "workers": 2},
+                {"name": "antigravity", "harness": "antigravity", "worker_names": ["y"], "workers": 1},
+            ]
+            cfg.paths.handoff_done.mkdir(parents=True, exist_ok=True)
+            cfg.paths.handoff_pending.mkdir(parents=True, exist_ok=True)
+            (cfg.paths.handoff_done / "1700000001_1_abc_solver-a_p1.json").write_text(
+                json.dumps({"problem": "p1"}), encoding="utf-8"
+            )
+            (cfg.paths.handoff_pending / "1700000002_1_def_solver-y_p2.json").write_text(
+                json.dumps({"problem": "p2"}), encoding="utf-8"
+            )
+            sub_sum = _submitter_summary(cfg)
+            by_h_ho = sub_sum["handoff"]["by_harness"]
+            self.assertEqual(by_h_ho["codex"]["done"], 1)
+            self.assertEqual(by_h_ho["codex"]["done_proofs"], 1)
+            self.assertEqual(by_h_ho["antigravity"]["pending"], 1)
+
+            now = time.time()
+            solves = [
+                {"id": "p1", "ts_epoch": now - 600.0, "worker": "a", "source": "site_tsv"},
+                {"id": "p2", "ts_epoch": now - 300.0, "worker": "y", "source": "site_tsv"},
+            ]
+            vel = compute_verified_solves_per_hour(cfg, _events=[], _now=now, _solves=solves)
+            self.assertEqual(vel["by_harness"]["codex"]["closing_total"], 1)
+            self.assertEqual(vel["by_harness"]["antigravity"]["closing_total"], 1)
+
+            events = [
+                {"kind": "claim", "worker": "a", "problem": "p1", "ts_epoch": now - 900.0},
+                {"kind": "claim", "worker": "y", "problem": "p2", "ts_epoch": now - 800.0},
+                {"kind": "claim", "worker": "y", "problem": "p3", "ts_epoch": now - 700.0},
+                {"kind": "rescue_hydrate", "worker": "a", "problem": "p1", "ts_epoch": now - 850.0},
+            ]
+            conv = _compute_conversion_telemetry(events, now, verified_solves=solves, cfg=cfg)
+            c6_h = conv["6h"]["by_harness"]
+            self.assertEqual(c6_h["codex"]["claims"], 1)
+            self.assertEqual(c6_h["codex"]["solves"], 1)
+            self.assertEqual(c6_h["codex"]["conversion_rate"], 1.0)
+            self.assertEqual(c6_h["codex"]["rescues"]["solves"], 1)
+            self.assertEqual(c6_h["antigravity"]["claims"], 2)
+            self.assertEqual(c6_h["antigravity"]["solves"], 1)
+            self.assertEqual(c6_h["antigravity"]["conversion_rate"], 0.5)
+
     def test_settings_roundtrip_preserves_windows_ssh_key_path_and_blocks_redacted_placeholder(self) -> None:
         from unittest import mock
         from lts_fleet.config import REDACTED_SENTINEL, redact_text_secrets

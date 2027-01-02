@@ -2419,6 +2419,7 @@ _VALID_ALL_OVERVIEW_WINS: tuple[str, ...] = (
     "rail-solvers",
 )
 _GUTTER_GROUP_KEY_RE = re.compile(r"^(?:solver|overseer):[a-z0-9][a-z0-9_-]{0,40}\Z")
+_HARNESS_VIEW_RE = re.compile(r"^(?:all|[a-z0-9][a-z0-9_-]{0,40})\Z")
 
 
 def _sanitize_overview_layout(raw: Any) -> dict[str, Any] | None:
@@ -2532,6 +2533,10 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
         ov_layout = _sanitize_overview_layout(raw["overview_layout"])
         if ov_layout is not None:
             out["overview_layout"] = ov_layout
+    if "overview_harness_view" in raw and isinstance(raw["overview_harness_view"], str):
+        hv = raw["overview_harness_view"].strip().lower()
+        if _HARNESS_VIEW_RE.fullmatch(hv):
+            out["overview_harness_view"] = hv
     if "saved_overview_layout" in raw:
         raw_saved = raw["saved_overview_layout"]
         if raw_saved is None:
@@ -4201,13 +4206,62 @@ class FleetService:
                 audit["host"]["compile_slots_active"] = gate_snap["active_count"]
                 audit["host"]["compile_slots_max"] = gate_snap["max_slots"]
 
+        w_to_h_ov: dict[str, str] = {}
+        pool_to_h_ov: dict[str, str] = {}
+        cfg_harnesses_ov: list[str] = []
+        seen_h_ov: set[str] = set()
+        for pool in cfg.pools:
+            hk_p = str(pool.get("harness") or "generic-mcp").strip().lower() or "generic-mcp"
+            pname_p = str(pool.get("name") or "default").strip().lower()
+            pool_to_h_ov[pname_p] = hk_p
+            if hk_p not in seen_h_ov:
+                seen_h_ov.add(hk_p)
+                cfg_harnesses_ov.append(hk_p)
+            for wn_p in pool.get("worker_names") or []:
+                wn_norm = normalize_worker_id(str(wn_p), allow_empty=True)
+                if wn_norm:
+                    w_to_h_ov[wn_norm] = hk_p
+        feed_by_harness: dict[str, list[dict[str, Any]]] = {hk_p: [] for hk_p in cfg_harnesses_ov}
+        recent_results_by_harness: dict[str, list[dict[str, Any]]] = {hk_p: [] for hk_p in cfg_harnesses_ov}
+
         if has_config or cfg.paths.claims_dir.is_dir():
             events_since = now_ep - max(_EVENTS_LOOKBACK_SEC, float(win) * 60.0)
             raw_events_all = _read_events_cached(cfg, since_epoch=events_since, max_lines=_EVENTS_MAX_LINES)
-            feed = [e for e in raw_events_all if e.get("kind") in FEED_EVENT_KINDS][-40:]
+            feed_all_kind = [e for e in raw_events_all if e.get("kind") in FEED_EVENT_KINDS]
+            feed = feed_all_kind[-40:]
             feed.reverse()
-            recent_results = _tail_lines_from_eof(cfg.paths.handoff_results, max_lines=25)
-            recent_results.reverse()
+            for ev in reversed(feed_all_kind):
+                if all(len(v) >= 25 for v in feed_by_harness.values()):
+                    break
+                matched_hs: set[str] = set()
+                for wk_field in ("worker", "target_worker", "source_worker"):
+                    w_raw = str(ev.get(wk_field) or "").strip()
+                    if w_raw:
+                        wn_ev = normalize_worker_id(w_raw.removeprefix("solver-"), allow_empty=True)
+                        if wn_ev in w_to_h_ov:
+                            matched_hs.add(w_to_h_ov[wn_ev])
+                ev_pool = str(ev.get("pool") or "").strip().lower()
+                if ev_pool and ev_pool in pool_to_h_ov:
+                    matched_hs.add(pool_to_h_ov[ev_pool])
+                ev_har = str(ev.get("harness") or "").strip().lower()
+                if ev_har and ev_har in feed_by_harness:
+                    matched_hs.add(ev_har)
+                for mhk in matched_hs:
+                    if len(feed_by_harness[mhk]) < 25:
+                        feed_by_harness[mhk].append(ev)
+            recent_results_all = _tail_lines_from_eof(cfg.paths.handoff_results, max_lines=120)
+            recent_results_all.reverse()
+            recent_results = recent_results_all[:25]
+            for rr in recent_results_all:
+                if all(len(v) >= 20 for v in recent_results_by_harness.values()):
+                    break
+                w_raw = str(rr.get("worker") or "").strip()
+                if not w_raw:
+                    continue
+                wn_r = normalize_worker_id(w_raw.removeprefix("solver-"), allow_empty=True)
+                hk_r = w_to_h_ov.get(wn_r, "")
+                if hk_r and len(recent_results_by_harness[hk_r]) < 20:
+                    recent_results_by_harness[hk_r].append(rr)
         else:
             raw_events_all = []
             feed = []
@@ -4539,7 +4593,9 @@ class FleetService:
             "compile_gate": gate_snap,
             "profiles": _profile_comparison(snap),
             "feed": feed,
+            "feed_by_harness": feed_by_harness,
             "recent_results": recent_results,
+            "recent_results_by_harness": recent_results_by_harness,
             "prompts_status": {
                 "ready_dir": str(ready_dir),
                 "overseer_ready": overseer_ready,

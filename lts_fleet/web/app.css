@@ -3870,6 +3870,9 @@ body:not(.ov-boot-pending) #ov-boot-loader {
   align-items: stretch;
   width: 100%;
 }
+#ov-live-content.is-harness-filtered .ov-deck-hero-row {
+  grid-template-columns: 1fr;
+}
 
 .ov-deck-mid-grid {
   display: grid;
@@ -5406,18 +5409,44 @@ details[open] > summary .feed-chevron::before {
 }
 
 /* Topbar palette picker, high-contrast toggle, animation toggle & 5-step Deliver Cargo modal */
-.topbar-palette-wrap {
+.topbar-palette-wrap,
+.topbar-harness-wrap {
   position: relative;
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
 }
 
-.topbar-palette-btn::after {
+.topbar-palette-btn::after,
+.topbar-harness-btn::after {
   content: "▾";
   font-size: 11px;
   color: var(--text-muted);
   margin-left: 2px;
+}
+
+.topbar-harness-btn.is-filtered {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.harness-view-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+.harness-view-dot.dot-all { background: var(--accent); }
+.harness-view-dot.dot-ok { background: var(--ok); }
+.harness-view-dot.dot-warn { background: var(--warn); }
+.harness-view-dot.dot-muted { background: var(--text-muted); }
+
+.harness-view-menu {
+  left: auto;
+  right: 0;
+  min-width: 220px;
 }
 
 .palette-swatch {
