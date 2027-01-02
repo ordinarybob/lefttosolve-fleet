@@ -3176,6 +3176,12 @@
     "OWNERLESS_CLAIM_LOCKS",
     "STALE_GIT_OR_BATCH_LOCKS",
     "QUEUE_EXHAUSTION_APPROACHING",
+    "CRITIC_VERDICT_RED",
+    "CRITIC_VERDICT_YELLOW",
+    "RESCUE_BLOAT",
+    "HANDOFF_FAILURES",
+    "BACKLOG_PRESSURE",
+    "WEDGE_GRIDLOCK_DUE",
   ]);
 
   function humanizeFleetFlag(rawFlag, { allServicesStopped, refresherStopped, refresherLastError }) {
@@ -3198,16 +3204,11 @@
       SUBMITTER_OFFLINE_WITH_PENDING: ["Proof Submitter stopped with proofs waiting", "badge-warn"],
       OFFLINE_SUBMITTER_UNSENT: ["Unsent proofs waiting for Proof Submitter", "badge-warn"],
       QUEUE_CORRUPT: ["Problem list needs rebuild", "badge-err"],
-      HANDOFF_FAILURES: ["Proof verification failed", "badge-err"],
-      BACKLOG_PRESSURE: ["Upload queue backing up", "badge-warn"],
       STALE_PROCESSING: ["Proof check stuck in queue", "badge-warn"],
       REPEATED_SEND_FAILURES: ["Repeated upload failures", "badge-err"],
-      SITE_UPLOAD_CAP_BACKOFF: ["Site upload cap (100 MB)", "badge-warn"],
+      SITE_UPLOAD_CAP_BACKOFF: ["Site upload cap (100 MB)", "badge-info"],
       LOCK_COLLISION: ["Duplicate solver claim", "badge-err"],
       BACKEND_LOAD_ERROR: ["Compute backend error", "badge-err"],
-      CRITIC_VERDICT_RED: ["Blind critic flagged quality issue", "badge-err"],
-      CRITIC_VERDICT_YELLOW: ["Blind critic flagged caution", "badge-warn"],
-      RESCUE_BLOAT: ["Rescue checkpoints accumulating without closing", "badge-warn"],
     };
     if (map[code]) {
       return { text: map[code][0], cls: map[code][1], raw };
@@ -3227,6 +3228,7 @@
     "META_WORK_RATIO",
     "RERUN_SERIES_BLOAT",
     "ZERO_COMPILE_SHOPPING",
+    "CLAIM_SHOPPING_CHURN",
     "HIGH_COMPILE_RETRY_BURN",
     "CROSS_WINDOW_RETRY_BURN",
     "OVERSIZED_SCRATCH",
@@ -4946,11 +4948,7 @@
             const unclosedBadPct = Math.round(Number(cm.unclosed_stratum_bad_rate || 0) * 100);
             const deadPct = Math.round(Number(cm.weighted_dead_end_rate || 0) * 100);
             const noisePct = Math.round(Number(cm.rescue_noise_rate || 0) * 100);
-            const bloatBadge =
-              hasVerdict && critic.rescue_bloat
-                ? ` <span class="badge badge-warn">Rescue bloat</span>`
-                : "";
-            const dueBadge = trigDue ? ` <span class="badge badge-warn">Due now</span>` : "";
+            const dueNote = trigDue ? ` &middot; due` : "";
             const runnerBits = [];
             if (hasVerdict) {
               const rParts = [];
@@ -4988,7 +4986,7 @@
                 <div class="critic-metric-cell">
                   <span class="critic-metric-lbl">Next Audit Trigger</span>
                   <span class="critic-metric-val mono">${esc(deltaBundles)}/${esc(th.bundles ?? 50)}b · ${esc(deltaRescues)}/${esc(th.rescues ?? 100)}r</span>
-                  <span class="critic-metric-sub">${esc(activeHr.toFixed(1))}/${esc(th.active_hours ?? 2)}h active${dueBadge}</span>
+                  <span class="critic-metric-sub">${esc(activeHr.toFixed(1))}/${esc(th.active_hours ?? 2)}h active${dueNote}</span>
                 </div>
               </div>`;
             const recsHtml = recs.length
@@ -5024,7 +5022,7 @@
             criticStripEl.innerHTML = `<div class="critic-strip-head">
                 <div class="critic-strip-title">
                   <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
-                  ${hasVerdict && critic.pathology && critic.pathology !== "none" ? `<strong>${esc(critic.pathology)}</strong>` : ""}${bloatBadge}
+                  ${hasVerdict && critic.pathology && critic.pathology !== "none" ? `<strong>${esc(critic.pathology)}</strong>` : ""}
                 </div>
                 <button type="button" class="btn btn-ghost btn-xs js-open-overseer-settings">Configure</button>
               </div>
@@ -5159,9 +5157,340 @@
       }
     }
 
+    renderSolvingPulse(data, {
+      audit,
+      activeHarness,
+      isFiltered,
+      hLabel,
+      conv6,
+      siteBackoff,
+      queuedVerifiedTotal,
+      checks1hFleet,
+      checksPassPct,
+    });
     renderSideFeeds(data);
     if (state.overviewLayout && state.overviewLayout.mode === "free") {
       scheduleFreeCanvasReflow();
+    }
+  }
+
+  let _pulseRenderSig = "";
+
+  function _pulseShortHarness(hk) {
+    const k = normHarnessKey(hk);
+    if (k === "claude-code") return "Claude";
+    if (k === "antigravity") return "AGY";
+    if (k === "codex") return "Codex";
+    if (k === "gemini-cli") return "Gemini";
+    return harnessLabel(k).split(" ")[0] || k;
+  }
+
+  function _pulseFmtRange(startEp, endEp) {
+    try {
+      const s = Number(startEp);
+      const e = Number(endEp);
+      if (!Number.isFinite(s) || !Number.isFinite(e) || s <= 0) return "";
+      const opts = { hour: "2-digit", minute: "2-digit" };
+      return `${new Date(s * 1000).toLocaleTimeString([], opts)}–${new Date(e * 1000).toLocaleTimeString([], opts)}`;
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function _pulseArcPath(cx, cy, r, startDeg, endDeg) {
+    const rad = (deg) => ((deg - 90) * Math.PI) / 180;
+    const x1 = cx + r * Math.cos(rad(startDeg));
+    const y1 = cy + r * Math.sin(rad(startDeg));
+    const x2 = cx + r * Math.cos(rad(endDeg));
+    const y2 = cy + r * Math.sin(rad(endDeg));
+    const large = Math.abs(endDeg - startDeg) > 180 ? 1 : 0;
+    return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`;
+  }
+
+  function renderSolvingPulse(data, ctx = {}) {
+    const timelineEl = $("ov-pulse-timeline");
+    const effEl = $("ov-pulse-efficiency");
+    const momEl = $("ov-pulse-momentum");
+    const titleEl = $("ov-progress-title");
+    const sumEl = $("ov-progress-summary");
+    if (!timelineEl && !effEl && !momEl) return;
+
+    const audit = (ctx.audit && typeof ctx.audit === "object") ? ctx.audit : {};
+    const inc = (audit.incremental_progress && typeof audit.incremental_progress === "object")
+      ? audit.incremental_progress
+      : {};
+    const isFiltered = Boolean(ctx.isFiltered);
+    const activeHarness = normHarnessKey(ctx.activeHarness);
+    const hLabel = String(ctx.hLabel || harnessLabel(activeHarness) || "Fleet");
+    const hIncAll = (inc.by_harness && typeof inc.by_harness === "object") ? inc.by_harness : {};
+    const hInc = isFiltered && hIncAll[activeHarness] && typeof hIncAll[activeHarness] === "object"
+      ? hIncAll[activeHarness]
+      : null;
+
+    const rawBuckets = isFiltered
+      ? ((hInc && Array.isArray(hInc.buckets_4h)) ? hInc.buckets_4h : [])
+      : (Array.isArray(inc.buckets_4h) ? inc.buckets_4h : []);
+    const buckets = rawBuckets.slice(-16);
+    while (buckets.length < 16) {
+      buckets.unshift({ start_epoch: 0, end_epoch: 0, pass: 0, fail: 0, claims: 0, rescues: 0, closed: 0, closed_uploaded: 0, closed_queued: 0 });
+    }
+
+    const funnel = (isFiltered ? (hInc && hInc.funnel_4h) : inc.funnel_4h) || {};
+    const checksPass = Number(funnel.checks_pass ?? buckets.reduce((a, b) => a + Number(b.pass || 0), 0));
+    const checksFail = Number(funnel.checks_fail ?? buckets.reduce((a, b) => a + Number(b.fail || 0), 0));
+    const checksTotal = Number(funnel.checks_total ?? (checksPass + checksFail));
+    const passPct = checksTotal > 0 ? Math.round((checksPass / checksTotal) * 100) : 0;
+    const claims4h = Number(funnel.claims ?? buckets.reduce((a, b) => a + Number(b.claims || 0), 0));
+    const rescues4h = Number(funnel.rescues ?? buckets.reduce((a, b) => a + Number(b.rescues || 0), 0));
+    const closedUp4h = Number(funnel.closed_uploaded ?? buckets.reduce((a, b) => a + Number(b.closed_uploaded || 0), 0));
+    const closedQ4h = Number(funnel.closed_queued ?? buckets.reduce((a, b) => a + Number(b.closed_queued || 0), 0));
+    const closed4h = Number(funnel.closed ?? (closedUp4h + closedQ4h));
+
+    const matRaw = (isFiltered ? (hInc && hInc.rescue_maturity) : inc.rescue_maturity) || {};
+    const rTotals = (inc.rescue_totals && typeof inc.rescue_totals === "object") ? inc.rescue_totals : {};
+    const rOpen = Number(matRaw.open ?? (isFiltered ? 0 : (rTotals.open ?? 0)));
+    const rCap = Math.max(1, Number(matRaw.cap ?? rTotals.cap ?? 150));
+    const rMultiLem = Number(matRaw.multi_with_lemmas ?? (isFiltered ? 0 : (rTotals.multi_attempt ?? 0)));
+    const rSingleLem = Number(matRaw.single_with_lemmas ?? 0);
+    const rRawOpen = Number(matRaw.raw_open ?? Math.max(0, rOpen - rMultiLem - rSingleLem));
+    const rLemmas = Number(matRaw.proven_lemmas ?? (isFiltered ? 0 : (rTotals.total_proven_lemmas ?? 0)));
+    const rHydr6 = Number(matRaw.hydrated_6h ?? (isFiltered ? 0 : (rTotals.hydrated_6h ?? 0)));
+    const rClosed6 = Number(matRaw.closed_6h ?? (isFiltered ? 0 : (rTotals.closed_6h ?? 0)));
+
+    const waitAll = (inc.verified_waiting_upload && typeof inc.verified_waiting_upload === "object")
+      ? inc.verified_waiting_upload
+      : {};
+    const waitObj = isFiltered
+      ? ((hInc && hInc.verified_waiting_upload) || (waitAll.by_harness && waitAll.by_harness[activeHarness]) || {})
+      : waitAll;
+    const waitTotal = Number(waitObj.total ?? ctx.queuedVerifiedTotal ?? 0);
+    const wait1h = Number(waitObj.count_1h ?? 0);
+    const wait4h = Number(waitObj.count_4h ?? 0);
+    const siteBackoff = (ctx.siteBackoff && typeof ctx.siteBackoff === "object")
+      ? ctx.siteBackoff
+      : (inc.site_upload_backoff && typeof inc.site_upload_backoff === "object" ? inc.site_upload_backoff : {});
+    const isCapPaused = Boolean(siteBackoff.active && siteBackoff.reason === "site_pending_cap");
+
+    const conv6 = (ctx.conv6 && typeof ctx.conv6 === "object") ? ctx.conv6 : {};
+    const c6Claims = Number(conv6.claims || 0);
+    const c6Solves = Number(conv6.solves || 0);
+    const c6Pct = c6Claims > 0 ? ((c6Solves / c6Claims) * 100).toFixed(c6Solves > 0 && c6Solves / c6Claims < 0.1 ? 1 : 0) : null;
+
+    if (titleEl && titleEl.firstChild && titleEl.firstChild.nodeType === 3) {
+      titleEl.firstChild.nodeValue = isFiltered ? `${hLabel} · Solving Pulse` : "Solving Pulse";
+    }
+    if (sumEl) {
+      const checks1h = Number(ctx.checks1hFleet ?? inc.checks_1h ?? 0);
+      const pct1h = Number(ctx.checksPassPct ?? inc.checks_pass_pct ?? 0);
+      sumEl.textContent = checks1h > 0
+        ? `1h: ${pct1h}% pass · 4h: ${closed4h} closed`
+        : `4h: ${checksTotal} checks · ${closed4h} closed`;
+    }
+
+    const pSig = JSON.stringify({
+      h: isFiltered ? activeHarness : "all",
+      b: buckets.map((b) => [b.pass, b.fail, b.claims, b.rescues, b.closed]),
+      f: [checksPass, checksFail, claims4h, rescues4h, closed4h],
+      m: [rOpen, rCap, rMultiLem, rSingleLem, rRawOpen, rLemmas, rHydr6, rClosed6],
+      w: [waitTotal, wait1h, wait4h, isCapPaused ? 1 : 0],
+      c: [c6Claims, c6Solves],
+      hc: Object.keys(hIncAll).map((hk) => {
+        const hf = (hIncAll[hk] && hIncAll[hk].funnel_4h) || {};
+        return [hk, hf.checks_pass || 0, hf.checks_fail || 0, hf.closed || 0];
+      }),
+    });
+    if (pSig === _pulseRenderSig) return;
+    _pulseRenderSig = pSig;
+
+    // Panel 1: 4h Activity & Closures SVG stacked bar chart
+    if (timelineEl) {
+      const maxChecks = Math.max(1, ...buckets.map((b) => Number(b.pass || 0) + Number(b.fail || 0)));
+      const W = 320;
+      const topY = 16;
+      const baseY = 82;
+      const plotH = baseY - topY;
+      const slotW = W / 16;
+      const barW = slotW - 5;
+      const midY = topY + plotH / 2;
+
+      const colsHtml = buckets
+        .map((b, i) => {
+          const bp = Number(b.pass || 0);
+          const bf = Number(b.fail || 0);
+          const bc = Number(b.closed || 0);
+          const br = Number(b.rescues || 0);
+          const bcl = Number(b.claims || 0);
+          const tot = bp + bf;
+          const x = i * slotW + 2.5;
+          const cx = x + barW / 2;
+          const hTot = tot > 0 ? Math.max(4, Math.round((tot / maxChecks) * plotH)) : 0;
+          const hPass = tot > 0 ? Math.round((bp / tot) * hTot) : 0;
+          const hFail = Math.max(0, hTot - hPass);
+          const yFail = baseY - hTot;
+          const yPass = baseY - hPass;
+          const bPct = tot > 0 ? Math.round((bp / tot) * 100) : 0;
+          const rangeTxt = _pulseFmtRange(b.start_epoch, b.end_epoch) || `Bucket ${i + 1}`;
+          const tip = `${rangeTxt} · ${bp}/${tot} pass (${bPct}%) · ${bc} closed · ${br} rescues · ${bcl} claims`;
+          const rects = [];
+          if (hFail > 0) {
+            rects.push(`<rect class="pulse-bar-fail" x="${x.toFixed(1)}" y="${yFail}" width="${barW.toFixed(1)}" height="${hFail}" rx="2" />`);
+          }
+          if (hPass > 0) {
+            rects.push(`<rect class="pulse-bar-pass" x="${x.toFixed(1)}" y="${yPass}" width="${barW.toFixed(1)}" height="${hPass}" rx="2" />`);
+          }
+          if (bc > 0) {
+            const my = Math.max(6, yFail - 6);
+            rects.push(`<polygon class="pulse-marker-closed" points="${cx.toFixed(1)},${(my - 3.5).toFixed(1)} ${(cx + 3.5).toFixed(1)},${my.toFixed(1)} ${cx.toFixed(1)},${(my + 3.5).toFixed(1)} ${(cx - 3.5).toFixed(1)},${my.toFixed(1)}" />`);
+            if (bc >= 2) {
+              rects.push(`<text class="pulse-marker-closed-lbl mono" x="${cx.toFixed(1)}" y="${Math.max(7, my - 5).toFixed(1)}">${bc}</text>`);
+            }
+          }
+          if (br > 0) {
+            rects.push(`<circle class="pulse-marker-rescue" cx="${cx.toFixed(1)}" cy="${baseY + 5}" r="2.6" />`);
+          }
+          return `<g class="pulse-bar-col" data-bucket-idx="${i}"><title>${esc(tip)}</title><rect x="${(i * slotW).toFixed(1)}" y="0" width="${slotW.toFixed(1)}" height="94" fill="transparent" />${rects.join("")}</g>`;
+        })
+        .join("");
+
+      const emptyNote = checksTotal === 0 && closed4h === 0 && rescues4h === 0
+        ? `<div class="pulse-empty-note">Awaiting activity</div>`
+        : "";
+
+      timelineEl.innerHTML = `<div class="pulse-panel-head"><span>4h Activity</span><span class="mono small muted">${esc(fmtNumber(checksTotal))} chk &middot; ${esc(passPct)}% &middot; ${esc(closed4h)} closed</span></div>
+        <div class="pulse-svg-wrap">
+          <svg class="pulse-svg" data-pulse-chart="4h" viewBox="0 0 ${W} 94" preserveAspectRatio="xMidYMid meet" role="img" aria-label="4-hour Lean check and closure activity">
+            <line class="pulse-gridline" x1="0" y1="${topY}" x2="${W}" y2="${topY}" />
+            <line class="pulse-gridline" x1="0" y1="${midY}" x2="${W}" y2="${midY}" />
+            <line class="pulse-baseline" x1="0" y1="${baseY}" x2="${W}" y2="${baseY}" />
+            <text class="pulse-axis-lbl mono" x="${W - 2}" y="${topY - 3}" text-anchor="end">${esc(checksTotal > 0 ? maxChecks : 0)}</text>
+            ${colsHtml}
+          </svg>
+          <div class="pulse-axis-row mono"><span>-4h</span><span>-2h</span><span>Now</span></div>
+          ${emptyNote}
+        </div>`;
+    }
+
+    // Panel 2: Efficiency Radial Gauge + Harness Comparison or Single-Harness Funnel
+    if (effEl) {
+      const sweep = 240;
+      const startDeg = -120;
+      const activeDeg = checksTotal > 0 ? startDeg + (sweep * Math.max(0, Math.min(100, passPct))) / 100 : startDeg;
+      const arcCls = checksTotal === 0 ? "is-muted" : passPct >= 45 ? "is-ok" : passPct >= 25 ? "is-accent" : "is-warn";
+      const trackPath = _pulseArcPath(46, 44, 32, startDeg, startDeg + sweep);
+      const valPath = checksTotal > 0 && passPct > 0
+        ? `<path class="pulse-gauge-arc ${arcCls}" d="${_pulseArcPath(46, 44, 32, startDeg, activeDeg)}" />`
+        : "";
+      const convPill = c6Pct !== null
+        ? `<span class="pulse-gauge-pill mono" title="${esc(`${c6Solves}/${c6Claims} claims closed in 6h`)}">${esc(c6Pct)}% CLOSE</span>`
+        : `<span class="pulse-gauge-pill mono" title="No claims recorded in 6h">&mdash; CLOSE</span>`;
+
+      const configuredHarnesses = getConfiguredHarnesses(data);
+      const cmpKeys = configuredHarnesses.length
+        ? configuredHarnesses.map((h) => h.harness)
+        : Object.keys(hIncAll);
+      const showCmp = !isFiltered && cmpKeys.filter((hk) => hIncAll[hk]).length >= 2;
+      let rightHtml = "";
+      if (showCmp) {
+        rightHtml = `<div class="pulse-cmp-list" data-pulse-view="compare">${cmpKeys
+          .filter((hk) => hIncAll[hk])
+          .map((hk) => {
+            const hf = (hIncAll[hk] && hIncAll[hk].funnel_4h) || {};
+            const hp = Number(hf.checks_pass || 0);
+            const hfl = Number(hf.checks_fail || 0);
+            const htot = Number(hf.checks_total ?? (hp + hfl));
+            const hpct = htot > 0 ? Math.round((hp / htot) * 100) : 0;
+            const hcl = Number(hf.closed || 0);
+            const hclm = Number(hf.claims || 0);
+            const hres = Number(hf.rescues || 0);
+            const fCls = htot === 0 ? "is-muted" : hpct >= 45 ? "" : hpct >= 25 ? "is-accent" : "is-warn";
+            const tip = `${harnessLabel(hk)}: ${hp}/${htot} pass (${hpct}%) · ${hcl} closed · ${hres} rescues · ${hclm} claims (4h)`;
+            return `<div class="pulse-cmp-row" title="${esc(tip)}">
+              <span class="pulse-cmp-lbl">${esc(_pulseShortHarness(hk))}</span>
+              <div class="pulse-bar-track"><div class="pulse-bar-fill ${fCls}" style="width:${htot > 0 ? hpct : 0}%"></div></div>
+              <span class="pulse-cmp-val mono">${htot > 0 ? `${esc(hpct)}%` : "--"} &middot; ${esc(hcl)}&#10003;</span>
+            </div>`;
+          })
+          .join("")}</div>`;
+      } else {
+        const stages = [
+          { lbl: "Claims", val: claims4h, cls: "is-muted" },
+          { lbl: "Pass", val: checksPass, cls: "" },
+          { lbl: "Rescues", val: rescues4h, cls: "is-warn" },
+          { lbl: "Closed", val: closed4h, cls: "is-accent" },
+        ];
+        const maxSq = Math.max(1, ...stages.map((s) => Math.sqrt(Math.max(0, s.val))));
+        rightHtml = `<div class="pulse-funnel-list" data-pulse-view="funnel">${stages
+          .map((s) => {
+            const wPct = s.val > 0 ? Math.max(6, Math.round((Math.sqrt(s.val) / maxSq) * 100)) : 0;
+            return `<div class="pulse-cmp-row" title="${esc(`${s.lbl}: ${s.val} in last 4h`)}">
+              <span class="pulse-cmp-lbl">${esc(s.lbl)}</span>
+              <div class="pulse-bar-track"><div class="pulse-bar-fill ${s.cls}" style="width:${wPct}%"></div></div>
+              <span class="pulse-cmp-val mono">${esc(fmtNumber(s.val))}</span>
+            </div>`;
+          })
+          .join("")}</div>`;
+      }
+
+      effEl.innerHTML = `<div class="pulse-panel-head"><span>Efficiency</span><span class="mono small muted">${showCmp ? "By harness (4h)" : "Funnel (4h)"}</span></div>
+        <div class="pulse-eff-body">
+          <div class="pulse-gauge-wrap">
+            <svg class="pulse-gauge-svg" data-pulse-gauge="pass-rate" viewBox="0 0 92 78" role="img" aria-label="4-hour compile pass rate ${esc(passPct)} percent">
+              <path class="pulse-gauge-track" d="${trackPath}" />
+              ${valPath}
+              <text class="pulse-gauge-pct mono" x="46" y="47">${checksTotal > 0 ? `${esc(passPct)}%` : "--"}</text>
+              <text class="pulse-gauge-lbl" x="46" y="61">PASS</text>
+            </svg>
+            ${convPill}
+          </div>
+          ${rightHtml}
+        </div>`;
+    }
+
+    // Panel 3: Incremental Momentum (Rescue Maturity + Verified Pipeline segmented bars)
+    if (momEl) {
+      const matTotal = rMultiLem + rSingleLem + rRawOpen;
+      const denom = Math.max(rCap, matTotal, 1);
+      const scale = Math.min(1, rCap / denom);
+      const wMulti = Math.min(100, (rMultiLem / rCap) * 100 * scale);
+      const wSingle = Math.min(100 - wMulti, (rSingleLem / rCap) * 100 * scale);
+      const wRaw = Math.min(100 - wMulti - wSingle, (rRawOpen / rCap) * 100 * scale);
+
+      const pipeTot = closedUp4h + waitTotal;
+      const wUp = pipeTot > 0 ? (closedUp4h / pipeTot) * 100 : 0;
+      const wWait = pipeTot > 0 ? (waitTotal / pipeTot) * 100 : 0;
+      const capChip = isCapPaused
+        ? `<span class="badge badge-info" title="Uploads resume automatically when LeftToSolve's 100 MB pending limit clears">100 MB cap</span>`
+        : "";
+      const waitMeta = waitTotal > 0
+        ? `${fmtNumber(waitTotal)} queued (${fmtNumber(wait1h)} 1h · ${fmtNumber(wait4h)} 4h)`
+        : `${fmtNumber(closedUp4h)} uploaded 4h · queue clear`;
+
+      momEl.innerHTML = `<div class="pulse-panel-head"><span>Momentum</span><span class="mono small muted">${esc(fmtNumber(rLemmas))} lemmas</span></div>
+        <div class="pulse-mom-body">
+          <div class="pulse-seg-block" title="${esc(`${rMultiLem} multi-attempt with lemmas · ${rSingleLem} single-attempt with lemmas · ${rRawOpen} raw open`)}">
+            <div class="pulse-seg-head">
+              <span>Rescue Maturity</span>
+              <span class="mono small muted">${esc(fmtNumber(rOpen))}/${esc(fmtNumber(rCap))}</span>
+            </div>
+            <div class="pulse-seg-track" data-pulse-bar="rescue-maturity">
+              <div class="pulse-seg-ok" style="width:${wMulti.toFixed(1)}%"></div>
+              <div class="pulse-seg-accent" style="width:${wSingle.toFixed(1)}%"></div>
+              <div class="pulse-seg-muted" style="width:${wRaw.toFixed(1)}%"></div>
+            </div>
+            <div class="pulse-seg-meta mono">${esc(fmtNumber(rMultiLem))} resumed &middot; ${esc(fmtNumber(rLemmas))} lemmas &middot; ${esc(fmtNumber(rClosed6))}/${esc(fmtNumber(rHydr6))} closed 6h</div>
+          </div>
+          <div class="pulse-seg-block" title="${esc(`${closedUp4h} uploaded in 4h · ${waitTotal} locally verified waiting to upload`)}">
+            <div class="pulse-seg-head">
+              <span>Verified Pipeline</span>
+              <span class="pulse-seg-head-right">${capChip}<span class="mono small muted">${esc(fmtNumber(pipeTot))}</span></span>
+            </div>
+            <div class="pulse-seg-track" data-pulse-bar="verified-pipeline">
+              <div class="pulse-seg-ok" style="width:${wUp.toFixed(1)}%"></div>
+              <div class="pulse-seg-accent" style="width:${wWait.toFixed(1)}%"></div>
+            </div>
+            <div class="pulse-seg-meta mono">${esc(waitMeta)}</div>
+          </div>
+        </div>`;
     }
   }
 
@@ -5808,6 +6137,7 @@
   const DEFAULT_OVERVIEW_ORDER = [
     "hero-internal",
     "hero-external",
+    "progress",
     "resources",
     "pools",
     "pipeline",
@@ -5961,7 +6291,7 @@
     ) {
       const mergedWins = Object.assign({}, inc.windows);
       let changed = false;
-      ["services", "activity", "uploads"].forEach((wk) => {
+      ["services", "activity", "uploads", "progress"].forEach((wk) => {
         if (!mergedWins[wk] && loc.windows[wk]) {
           mergedWins[wk] = loc.windows[wk];
           changed = true;
@@ -6552,6 +6882,10 @@
         const bottom = (Number(wins[k].y) || 0) + (Number(wins[k].h) || 260);
         if (bottom > maxBottom) maxBottom = bottom;
       });
+      const fallbackCanvasW =
+        canvas && typeof canvas.getBoundingClientRect === "function"
+          ? Math.round(canvas.getBoundingClientRect().width || 0)
+          : 0;
       ALL_OVERVIEW_WINS.forEach((id, idx) => {
         const el = getOverviewWindowEl(id);
         if (!isOverviewWindowVisible(el) || wins[id]) return;
@@ -6559,7 +6893,9 @@
         wins[id] = clampWinGeom(id, {
           x: 0,
           y: yPos,
-          w: RAIL_WIN_SET.has(id) ? 300 : 620,
+          w: id === "progress"
+            ? Math.min(1100, Math.max(620, fallbackCanvasW || 960))
+            : (RAIL_WIN_SET.has(id) ? 300 : 620),
           h: RAIL_WIN_SET.has(id) ? 460 : null,
           z: idx + 1,
         });

@@ -4275,7 +4275,7 @@ test("renderOverview renders waiting-on-cap hero tiles and SITE_UPLOAD_CAP_BACKO
   });
   const capFlag = sb.exports.humanizeFleetFlag("SITE_UPLOAD_CAP_BACKOFF (32 locally verified waiting; retry in 10m)", {});
   assert.equal(capFlag && capFlag.text, "Site upload cap (100 MB)");
-  assert.equal(capFlag && capFlag.cls, "badge-warn");
+  assert.equal(capFlag && capFlag.cls, "badge-info");
 
   sb.exports.renderOverview({
     has_config: true,
@@ -4807,4 +4807,179 @@ test("Save Layout preserves exact compact window coords against stale server str
   assert.equal(sb.exports.state.overviewLayout.windows.pipeline.h, 353);
   sb.exports.setOverviewHarnessView("antigravity", { persist: false });
   assert.equal(sb.exports.state.overviewLayout.windows.solvers.x, 44);
+});
+
+test("Solving Pulse visual window renders 4h SVG bars, radial gauge, harness compare/funnel, rescue/pipeline bars, and warning noise is suppressed", () => {
+  const indexHtml = fs.readFileSync(path.join(path.dirname(APP_JS_PATH), "index.html"), "utf8");
+  const start = indexHtml.indexOf('id="ov-card-progress"');
+  assert.ok(start > 0, "Missing #ov-card-progress");
+  const end = indexHtml.indexOf("</article>", start);
+  const progressCard = indexHtml.slice(start, end);
+  assert.match(progressCard, /data-win-id="progress"/);
+  assert.match(progressCard, /data-collapse-win="progress"/);
+  for (const dir of ["n", "nw", "ne", "w", "e", "s", "sw", "se"]) {
+    assert.match(progressCard, new RegExp(`data-win-resize="progress" data-resize-dir="${dir}"`));
+  }
+  for (const subId of ["ov-pulse-timeline", "ov-pulse-efficiency", "ov-pulse-momentum", "ov-progress-summary"]) {
+    assert.match(progressCard, new RegExp(`id="${subId}"`));
+  }
+
+  const sb = makeSandbox({
+    prefillElements: [
+      ["ov-live-content", "div"],
+      ["ov-center-deck", "div"],
+      ["ov-progress-title", "h2"],
+      ["ov-progress-summary", "span"],
+      ["ov-pulse-timeline", "div"],
+      ["ov-pulse-efficiency", "div"],
+      ["ov-pulse-momentum", "div"],
+      ["ov-fleet-flags", "div"],
+      ["ov-critic-strip", "div"],
+      ["harness-view-wrap", "div"],
+      ["btn-harness-view", "button"],
+      ["harness-view-dot", "span"],
+      ["harness-view-label", "span"],
+      ["harness-view-menu", "div"],
+    ],
+    extraTestExports: ["humanizeFleetFlag", "humanizeWorkerFlag", "renderOverview"],
+  });
+
+  // Inactionable & duplicate fleet/worker flags suppressed
+  for (const suppressed of [
+    "CRITIC_VERDICT_RED (pathology=x; weighted_bad=62%)",
+    "CRITIC_VERDICT_YELLOW (pathology=x; weighted_bad=35%)",
+    "RESCUE_BLOAT (open=149; noise=50%)",
+    "HANDOFF_FAILURES (2)",
+    "BACKLOG_PRESSURE (pending=25, oldest=12m)",
+    "WEDGE_GRIDLOCK_DUE (gridlocked)",
+  ]) {
+    assert.equal(sb.exports.humanizeFleetFlag(suppressed, {}), null, `Should suppress ${suppressed}`);
+  }
+  assert.equal(sb.exports.humanizeWorkerFlag("CLAIM_SHOPPING_CHURN (5 <30s releases)"), null);
+
+  // Actionable fleet flags remain visible
+  for (const kept of ["QUEUE_CORRUPT", "SUBMITTER_OFFLINE (submitter-2)", "REPEATED_SEND_FAILURES (4)", "BACKEND_LOAD_ERROR (boom)", "LOCK_COLLISION (p)"]) {
+    const out = sb.exports.humanizeFleetFlag(kept, { allServicesStopped: false });
+    assert.ok(out && out.text, `Should keep actionable flag ${kept}`);
+  }
+
+  // _preserveLocalSplitWindows preserves progress window across stale server saves
+  sb.exports.state.overviewLayout = {
+    mode: "free",
+    windows: {
+      progress: { x: 10, y: 120, w: 980, h: 190, z: 4 },
+      pipeline: { x: 10, y: 320, w: 480, h: 200, z: 5 },
+    },
+  };
+  sb.exports.applyServerUiPrefs({
+    overview_layout: {
+      mode: "free",
+      windows: { pipeline: { x: 10, y: 320, w: 480, h: 200, z: 5 } },
+    },
+  });
+  assert.equal(sb.exports.state.overviewLayout.windows.progress.w, 980);
+  assert.equal(sb.exports.state.overviewLayout.windows.progress.y, 120);
+
+  const nowEp = Math.floor(Date.now() / 1000);
+  const mkBuckets = (passVal, failVal, closedVal, rescueVal) =>
+    Array.from({ length: 16 }, (_, i) => ({
+      start_epoch: nowEp - (16 - i) * 900,
+      end_epoch: nowEp - (15 - i) * 900,
+      pass: i === 15 ? passVal : 5,
+      fail: i === 15 ? failVal : 5,
+      claims: 3,
+      rescues: i === 14 ? rescueVal : 0,
+      closed_uploaded: i === 15 ? closedVal : 0,
+      closed_queued: 0,
+      closed: i === 15 ? closedVal : 0,
+    }));
+
+  const ovData = {
+    has_config: true,
+    initialized: true,
+    pools: [
+      { name: "default", harness: "codex", mode: "cli_dispatch", workers: 2, worker_names: ["a", "b"], running_count: 2 },
+      { name: "antigravity", harness: "antigravity", mode: "cli_dispatch", workers: 2, worker_names: ["y", "z"], running_count: 2 },
+    ],
+    audit: {
+      checks_1h: 60,
+      checks_pass_1h: 30,
+      fleet_flags: [
+        "CRITIC_VERDICT_RED (pathology=x; weighted_bad=62%)",
+        "RESCUE_BLOAT (open=149; noise=50%)",
+        "HANDOFF_FAILURES (2)",
+      ],
+      step_back_critic: {
+        health: "RED",
+        majority_harness: "codex",
+        pathology: "Threshold splits",
+        summary: "Summary",
+        metrics: { weighted_bad_submit_rate: 0.62 },
+        window_mix: { closed_roots: 1, closed_leaves_and_subtrees: 5, unclosed_reductions: 0 },
+        bundles: [],
+        rescues: [],
+        recommended_adjustments: [],
+        runner: { harness: "claude-code", model: "claude-fable-5-2", effort: "xhigh" },
+      },
+      step_back_trigger: { due: true, delta_bundles: 50, delta_rescues: 10, active_since_last_sec: 7200 },
+      workers: [
+        { worker: "a", harness: "codex", pool: "default", state: "WORKING", active_claims: [], flags: ["CLAIM_SHOPPING_CHURN (4)"] },
+        { worker: "y", harness: "antigravity", pool: "antigravity", state: "WORKING", active_claims: [], flags: ["NO_AUTO_FLAGS"] },
+      ],
+      incremental_progress: {
+        checks_1h: 60,
+        checks_pass_1h: 30,
+        checks_pass_pct: 50,
+        site_upload_backoff: { active: true, reason: "site_pending_cap", remaining_sec: 300 },
+        verified_waiting_upload: { total: 32, count_1h: 3, count_4h: 21, count_24h: 32 },
+        rescue_totals: { open: 149, cap: 150, multi_attempt: 45, total_proven_lemmas: 1960, hydrated_6h: 66, closed_6h: 0 },
+        buckets_4h: mkBuckets(12, 8, 3, 2),
+        funnel_4h: { claims: 48, checks_pass: 87, checks_fail: 83, checks_total: 170, pass_pct: 51, rescues: 2, closed_uploaded: 3, closed_queued: 2, closed: 5 },
+        rescue_maturity: { open: 149, cap: 150, multi_with_lemmas: 45, single_with_lemmas: 60, raw_open: 44, proven_lemmas: 1960, hydrated_6h: 66, closed_6h: 0 },
+        by_harness: {
+          codex: {
+            buckets_4h: mkBuckets(10, 4, 2, 2),
+            funnel_4h: { claims: 30, checks_pass: 70, checks_fail: 50, checks_total: 120, pass_pct: 58, rescues: 2, closed_uploaded: 2, closed_queued: 1, closed: 3 },
+            rescue_maturity: { open: 67, cap: 150, multi_with_lemmas: 25, single_with_lemmas: 20, raw_open: 22, proven_lemmas: 900, hydrated_6h: 30, closed_6h: 0 },
+            verified_waiting_upload: { total: 20, count_1h: 2, count_4h: 12 },
+          },
+          antigravity: {
+            buckets_4h: mkBuckets(2, 8, 1, 0),
+            funnel_4h: { claims: 18, checks_pass: 17, checks_fail: 33, checks_total: 50, pass_pct: 34, rescues: 0, closed_uploaded: 1, closed_queued: 1, closed: 2 },
+            rescue_maturity: { open: 0, cap: 150, multi_with_lemmas: 0, single_with_lemmas: 0, raw_open: 0, proven_lemmas: 0, hydrated_6h: 0, closed_6h: 0 },
+            verified_waiting_upload: { total: 12, count_1h: 1, count_4h: 9 },
+          },
+        },
+      },
+    },
+  };
+
+  // All Harnesses view: 16-bucket chart, radial gauge, harness compare bars, rescue & pipeline bars, no duplicate alarm pills
+  sb.exports.state.overview = ovData;
+  sb.exports.renderOverview(ovData);
+  const tlHtml = sb.document.getElementById("ov-pulse-timeline").innerHTML;
+  const effHtml = sb.document.getElementById("ov-pulse-efficiency").innerHTML;
+  const momHtml = sb.document.getElementById("ov-pulse-momentum").innerHTML;
+  assert.equal((tlHtml.match(/data-bucket-idx=/g) || []).length, 16);
+  assert.match(tlHtml, /pulse-marker-closed/);
+  assert.match(tlHtml, /pulse-marker-rescue/);
+  assert.match(effHtml, /data-pulse-gauge="pass-rate"/);
+  assert.match(effHtml, /data-pulse-view="compare"/);
+  assert.match(effHtml, /Codex/);
+  assert.match(effHtml, /AGY/);
+  assert.match(momHtml, /data-pulse-bar="rescue-maturity"/);
+  assert.match(momHtml, /data-pulse-bar="verified-pipeline"/);
+  assert.match(momHtml, /100 MB cap/);
+  assert.match(momHtml, /1,960 lemmas/);
+  assert.doesNotMatch(sb.document.getElementById("ov-fleet-flags").innerHTML, /Blind critic flagged|Rescue checkpoints|Proof verification failed/);
+  assert.doesNotMatch(sb.document.getElementById("ov-critic-strip").innerHTML, /Rescue bloat|Due now/);
+
+  // Single-harness view switches Efficiency right panel to 4-stage visual funnel
+  sb.exports.setOverviewHarnessView("codex", { persist: false });
+  const effCodex = sb.document.getElementById("ov-pulse-efficiency").innerHTML;
+  const momCodex = sb.document.getElementById("ov-pulse-momentum").innerHTML;
+  assert.match(effCodex, /data-pulse-view="funnel"/);
+  assert.match(effCodex, /58%/);
+  assert.match(momCodex, /67\/150/);
+  assert.match(momCodex, /900 lemmas/);
 });

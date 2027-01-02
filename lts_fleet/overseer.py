@@ -3053,6 +3053,207 @@ def _latest_resume_epoch(
     return latest
 
 
+def _build_incremental_pulse_telemetry(
+    *,
+    all_events: list[dict[str, Any]],
+    uploaded_closing: list[dict[str, Any]],
+    queued_closing: list[dict[str, Any]],
+    all_active_rescues: list[dict[str, Any]],
+    open_rescues_count: int,
+    rescue_cap: int,
+    rescue_by_harness: dict[str, dict[str, int]],
+    c6_resc: dict[str, Any],
+    c6_by_h: dict[str, Any],
+    w_to_h: dict[str, str],
+    harnesses: list[str],
+    now: float,
+    bucket_sec: float = 900.0,
+    n_buckets: int = 16,
+) -> dict[str, Any]:
+    """Build compact 4-hour 15-min bucketed visual telemetry for Solving Pulse."""
+    horizon_sec = bucket_sec * n_buckets
+    start_epoch = now - horizon_sec
+    cutoff_1h = now - 3600.0
+
+    def _empty_buckets() -> list[dict[str, Any]]:
+        out_b: list[dict[str, Any]] = []
+        for i in range(n_buckets):
+            bs = start_epoch + i * bucket_sec
+            out_b.append(
+                {
+                    "start_epoch": round(bs, 1),
+                    "end_epoch": round(bs + bucket_sec, 1),
+                    "pass": 0,
+                    "fail": 0,
+                    "claims": 0,
+                    "rescues": 0,
+                    "closed_uploaded": 0,
+                    "closed_queued": 0,
+                    "closed": 0,
+                }
+            )
+        return out_b
+
+    def _bucket_idx(ts_ep: float | None) -> int | None:
+        if ts_ep is None or ts_ep < start_epoch or ts_ep > now + 1.0:
+            return None
+        return max(0, min(n_buckets - 1, int((ts_ep - start_epoch) // bucket_sec)))
+
+    def _funnel_from_buckets(buckets: list[dict[str, Any]]) -> dict[str, Any]:
+        c_pass = sum(int(b["pass"]) for b in buckets)
+        c_fail = sum(int(b["fail"]) for b in buckets)
+        c_tot = c_pass + c_fail
+        c_up = sum(int(b["closed_uploaded"]) for b in buckets)
+        c_q = sum(int(b["closed_queued"]) for b in buckets)
+        return {
+            "claims": sum(int(b["claims"]) for b in buckets),
+            "checks_pass": c_pass,
+            "checks_fail": c_fail,
+            "checks_total": c_tot,
+            "pass_pct": int(round(100.0 * c_pass / c_tot)) if c_tot > 0 else 0,
+            "rescues": sum(int(b["rescues"]) for b in buckets),
+            "closed_uploaded": c_up,
+            "closed_queued": c_q,
+            "closed": c_up + c_q,
+        }
+
+    all_h: list[str] = []
+    seen_h: set[str] = set()
+    for hk in [*harnesses, *rescue_by_harness.keys(), *w_to_h.values()]:
+        clean_h = str(hk or "").strip().lower()
+        if clean_h and clean_h not in seen_h:
+            seen_h.add(clean_h)
+            all_h.append(clean_h)
+
+    fleet_buckets = _empty_buckets()
+    h_buckets: dict[str, list[dict[str, Any]]] = {hk: _empty_buckets() for hk in all_h}
+    h_waiting: dict[str, dict[str, int]] = {
+        hk: {"total": 0, "count_1h": 0, "count_4h": 0} for hk in all_h
+    }
+    h_maturity: dict[str, dict[str, int]] = {
+        hk: {
+            "open": int((rescue_by_harness.get(hk) or {}).get("open") or 0),
+            "cap": int(rescue_cap),
+            "multi_with_lemmas": 0,
+            "single_with_lemmas": 0,
+            "raw_open": 0,
+            "proven_lemmas": 0,
+            "hydrated_6h": int(((c6_by_h.get(hk) or {}).get("rescues") or {}).get("hydrated") or 0),
+            "closed_6h": int(((c6_by_h.get(hk) or {}).get("rescues") or {}).get("solves") or 0),
+        }
+        for hk in all_h
+    }
+
+    for ev in all_events:
+        if not isinstance(ev, dict):
+            continue
+        ts_ep = _parse_iso_epoch(ev.get("ts_epoch")) or _parse_iso_epoch(ev.get("ts"))
+        idx = _bucket_idx(ts_ep)
+        if idx is None:
+            continue
+        kind = str(ev.get("kind") or "")
+        field = ""
+        if kind == "compile":
+            field = "pass" if _safe_int(ev.get("rc", 0), 0) == 0 else "fail"
+        elif kind == "compile_lint_fail":
+            field = "fail"
+        elif kind == "claim":
+            field = "claims"
+        elif kind in ("rescue_created", "rescue_update", "rescue_create"):
+            field = "rescues"
+        else:
+            continue
+        fleet_buckets[idx][field] += 1
+        ew = _normalize_attribution_worker(ev.get("worker"))
+        ehk = w_to_h.get(ew, "")
+        if ehk and ehk in h_buckets:
+            h_buckets[ehk][idx][field] += 1
+
+    for s in uploaded_closing:
+        if not isinstance(s, dict):
+            continue
+        ts_ep = _safe_float(s.get("ts_epoch"), 0.0) or _parse_iso_epoch(s.get("ts")) or 0.0
+        idx = _bucket_idx(ts_ep if ts_ep > 0.0 else None)
+        if idx is None:
+            continue
+        fleet_buckets[idx]["closed_uploaded"] += 1
+        fleet_buckets[idx]["closed"] += 1
+        sw = _normalize_attribution_worker(s.get("worker"))
+        shk = w_to_h.get(sw, "")
+        if shk and shk in h_buckets:
+            h_buckets[shk][idx]["closed_uploaded"] += 1
+            h_buckets[shk][idx]["closed"] += 1
+
+    for s in queued_closing:
+        if not isinstance(s, dict):
+            continue
+        ts_ep = _safe_float(s.get("ts_epoch"), 0.0) or _parse_iso_epoch(s.get("ts")) or 0.0
+        sw = _normalize_attribution_worker(s.get("worker"))
+        shk = w_to_h.get(sw, "")
+        if shk and shk in h_waiting:
+            h_waiting[shk]["total"] += 1
+            if ts_ep >= cutoff_1h:
+                h_waiting[shk]["count_1h"] += 1
+            if ts_ep >= start_epoch:
+                h_waiting[shk]["count_4h"] += 1
+        idx = _bucket_idx(ts_ep if ts_ep > 0.0 else None)
+        if idx is None:
+            continue
+        fleet_buckets[idx]["closed_queued"] += 1
+        fleet_buckets[idx]["closed"] += 1
+        if shk and shk in h_buckets:
+            h_buckets[shk][idx]["closed_queued"] += 1
+            h_buckets[shk][idx]["closed"] += 1
+
+    fleet_mat: dict[str, int] = {
+        "open": int(open_rescues_count),
+        "cap": int(rescue_cap),
+        "multi_with_lemmas": 0,
+        "single_with_lemmas": 0,
+        "raw_open": 0,
+        "proven_lemmas": 0,
+        "hydrated_6h": int(c6_resc.get("hydrated") or 0),
+        "closed_6h": int(c6_resc.get("solves") or 0),
+    }
+    for rb in all_active_rescues:
+        if not isinstance(rb, dict):
+            continue
+        ana = rb.get("analysis") if isinstance(rb.get("analysis"), dict) else {}
+        proven_n = max(0, _safe_int(ana.get("proven_helper_count"), 0))
+        attempts_n = max(1, _safe_int(rb.get("attempts"), 1))
+        if proven_n > 0 and attempts_n >= 2:
+            m_key = "multi_with_lemmas"
+        elif proven_n > 0:
+            m_key = "single_with_lemmas"
+        else:
+            m_key = "raw_open"
+        fleet_mat[m_key] += 1
+        fleet_mat["proven_lemmas"] += proven_n
+        rw = _normalize_attribution_worker(rb.get("claimed_by") or rb.get("source_worker"))
+        rhk = w_to_h.get(rw, "")
+        if rhk and rhk in h_maturity:
+            h_maturity[rhk][m_key] += 1
+            h_maturity[rhk]["proven_lemmas"] += proven_n
+
+    by_harness_pulse: dict[str, dict[str, Any]] = {}
+    for hk in all_h:
+        by_harness_pulse[hk] = {
+            "buckets_4h": h_buckets[hk],
+            "funnel_4h": _funnel_from_buckets(h_buckets[hk]),
+            "rescue_maturity": h_maturity[hk],
+            "verified_waiting_upload": h_waiting[hk],
+        }
+
+    return {
+        "bucket_minutes": int(round(bucket_sec / 60.0)),
+        "buckets_4h": fleet_buckets,
+        "funnel_4h": _funnel_from_buckets(fleet_buckets),
+        "rescue_maturity": fleet_mat,
+        "waiting_by_harness": h_waiting,
+        "by_harness": by_harness_pulse,
+    }
+
+
 def _compute_conversion_telemetry(
     all_events: list[dict[str, Any]],
     now: float,
@@ -4673,6 +4874,24 @@ def run_audit(
     for wr in workstream_rows:
         wr.pop("_sort_key", None)
 
+    uploaded_closing = [
+        s for s in solves if clean_problem_id(str(s.get("id") or "")) not in _unclosed_audit_ids
+    ]
+    pulse = _build_incremental_pulse_telemetry(
+        all_events=all_events,
+        uploaded_closing=uploaded_closing,
+        queued_closing=queued_closing,
+        all_active_rescues=all_active_rescues,
+        open_rescues_count=len(open_rescues),
+        rescue_cap=int(getattr(_rescue_mod, "_MAX_OPEN_RESCUES", 150)),
+        rescue_by_harness=rescue_by_harness,
+        c6_resc=c6_resc,
+        c6_by_h=c6_by_h,
+        w_to_h=w_to_h_rs,
+        harnesses=list(rescue_by_harness.keys()),
+        now=now,
+    )
+
     incremental_progress: dict[str, Any] = {
         "checks_1h": int(total_checks_1h),
         "checks_pass_1h": int(pass_checks_1h),
@@ -4686,6 +4905,7 @@ def run_audit(
             "rate_1h": float(fleet_vel_d.get("queued_verified_1h") or 0.0),
             "rate_4h": float(fleet_vel_d.get("queued_verified_4h") or 0.0),
             "recent": queued_recent,
+            "by_harness": pulse["waiting_by_harness"],
         },
         "rescue_totals": {
             "open": len(open_rescues),
@@ -4698,6 +4918,11 @@ def run_audit(
             "total_proven_lemmas": total_proven_lemmas,
         },
         "workstreams": workstream_rows[:8],
+        "bucket_minutes": pulse["bucket_minutes"],
+        "buckets_4h": pulse["buckets_4h"],
+        "funnel_4h": pulse["funnel_4h"],
+        "rescue_maturity": pulse["rescue_maturity"],
+        "by_harness": pulse["by_harness"],
     }
 
     return {

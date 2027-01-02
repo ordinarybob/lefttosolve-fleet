@@ -5855,6 +5855,310 @@ details[open] > summary .feed-chevron::before {
   border-color: var(--err);
 }
 
+/* Solving Pulse — Visual Incremental Metrics */
+.pulse-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.pulse-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.pulse-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+}
+.pulse-dot.dot-pass { background: var(--ok); }
+.pulse-dot.dot-fail { background: rgba(148, 163, 184, 0.55); }
+.pulse-dot.dot-closed {
+  background: var(--accent-hover);
+  border-radius: 1px;
+  transform: rotate(45deg);
+  width: 6.5px;
+  height: 6.5px;
+}
+.pulse-dot.dot-rescue { background: var(--warn); }
+
+.pulse-grid {
+  display: grid;
+  grid-template-columns: minmax(240px, 1.45fr) minmax(220px, 1.15fr) minmax(200px, 1fr);
+  gap: 10px;
+  align-items: stretch;
+  min-width: 0;
+}
+@container (max-width: 740px) {
+  .pulse-grid {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+}
+
+.pulse-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--data-surface);
+}
+.pulse-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.pulse-panel-head .mono {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 600;
+}
+
+.pulse-svg-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 92px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.pulse-svg {
+  width: 100%;
+  height: 96px;
+  display: block;
+  overflow: visible;
+}
+.ov-win.has-custom-height .pulse-svg {
+  height: clamp(68px, 100%, 130px);
+}
+.pulse-gridline {
+  stroke: var(--border);
+  stroke-width: 0.75;
+  stroke-dasharray: 2 3;
+}
+.pulse-baseline {
+  stroke: var(--border-strong);
+  stroke-width: 0.8;
+}
+.pulse-bar-pass {
+  fill: var(--ok);
+  opacity: 0.92;
+}
+.pulse-bar-fail {
+  fill: rgba(148, 163, 184, 0.34);
+}
+:root:not([data-theme="dark"]) .pulse-bar-fail {
+  fill: rgba(100, 116, 139, 0.28);
+}
+.pulse-bar-col:hover .pulse-bar-pass,
+.pulse-bar-col:hover .pulse-bar-fail {
+  opacity: 1;
+  filter: brightness(1.16);
+}
+.pulse-marker-closed {
+  fill: var(--accent-hover);
+  stroke: var(--surface-solid);
+  stroke-width: 0.8;
+}
+.pulse-marker-closed-lbl {
+  fill: var(--accent-hover);
+  font-size: 7.5px;
+  font-weight: 700;
+  text-anchor: middle;
+}
+.pulse-marker-rescue {
+  fill: var(--warn);
+}
+.pulse-axis-lbl {
+  fill: var(--text-muted);
+  font-size: 8px;
+}
+.pulse-axis-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+.pulse-empty-note {
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+.pulse-eff-body {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pulse-gauge-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 88px;
+}
+.pulse-gauge-svg {
+  width: 88px;
+  height: 76px;
+  display: block;
+}
+.pulse-gauge-track {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 8;
+  stroke-linecap: round;
+}
+.pulse-gauge-arc {
+  fill: none;
+  stroke-width: 8;
+  stroke-linecap: round;
+}
+.pulse-gauge-arc.is-ok { stroke: var(--ok); }
+.pulse-gauge-arc.is-accent { stroke: var(--accent-hover); }
+.pulse-gauge-arc.is-warn { stroke: var(--warn); }
+.pulse-gauge-arc.is-muted { stroke: var(--border-strong); }
+.pulse-gauge-pct {
+  fill: var(--text);
+  font-size: 18px;
+  font-weight: 800;
+  text-anchor: middle;
+}
+.pulse-gauge-lbl {
+  fill: var(--text-muted);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-anchor: middle;
+}
+.pulse-gauge-pill {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+
+.pulse-cmp-list,
+.pulse-funnel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pulse-cmp-row {
+  display: grid;
+  grid-template-columns: minmax(48px, 68px) minmax(48px, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+.pulse-cmp-lbl {
+  color: var(--text-secondary);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pulse-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.pulse-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ok);
+}
+.pulse-bar-fill.is-accent { background: var(--accent-hover); }
+.pulse-bar-fill.is-warn { background: var(--warn); }
+.pulse-bar-fill.is-muted { background: var(--border-strong); }
+.pulse-cmp-val {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.pulse-mom-body {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pulse-seg-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pulse-seg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.pulse-seg-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.pulse-seg-track {
+  display: flex;
+  width: 100%;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.pulse-seg-ok { background: var(--ok); height: 100%; }
+.pulse-seg-accent { background: var(--accent-hover); height: 100%; }
+.pulse-seg-muted { background: rgba(148, 163, 184, 0.42); height: 100%; }
+.pulse-seg-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root[data-contrast="high"] .pulse-panel,
+:root[data-contrast="high"] .pulse-bar-track,
+:root[data-contrast="high"] .pulse-seg-track {
+  border-color: var(--border-strong);
+}
+:root[data-contrast="high"] .pulse-bar-fail {
+  fill: rgba(148, 163, 184, 0.62);
+}
+
 /* The local Overview flight is independent of the OS window-animation setting. */
 .fleet-sky {
   position: fixed;

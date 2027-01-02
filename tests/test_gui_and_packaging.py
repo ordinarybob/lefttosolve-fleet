@@ -5456,6 +5456,7 @@ class GuiAndPackagingTests(unittest.TestCase):
                         "mode": " Free ",
                         "windows": {
                             "health": {"x": -20, "y": 9999, "w": 100, "h": 50, "z": 0},
+                            "progress": {"x": 10, "y": 140, "w": 960, "h": 180, "z": 4},
                             "solvers": {"x": 400, "y": 250, "w": 9999, "h": 5000, "z": 9999},
                             "resources": {"x": 320, "y": 120, "w": 540, "h": None, "z": 5},
                             "bad-id": {"x": 10, "y": 10, "w": 300},
@@ -5477,6 +5478,7 @@ class GuiAndPackagingTests(unittest.TestCase):
             ov_layout["windows"],
             {
                 "health": {"x": 0, "y": 6000, "w": 220, "h": 100, "z": 1},
+                "progress": {"x": 10, "y": 140, "w": 960, "h": 180, "z": 4},
                 "solvers": {"x": 400, "y": 250, "w": 3600, "h": 3000, "z": 1000},
                 "resources": {"x": 320, "y": 120, "w": 540, "h": None, "z": 5},
             },

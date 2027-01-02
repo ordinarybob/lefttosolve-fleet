@@ -1730,6 +1730,101 @@ class TestDashboardMetricsHygiene(unittest.TestCase):
                 audit2 = overseer.run_audit(cfg, window_minutes=20)
             self.assertTrue(any(f.startswith("REPEATED_SEND_FAILURES") for f in audit2["fleet_flags"]), audit2["fleet_flags"])
 
+    def test_incremental_pulse_buckets_and_harness_slices(self) -> None:
+        from unittest import mock
+        from lts_fleet import overseer, rescue
+        from lts_fleet.events import append_jsonl
+        from lts_fleet.resources import HostSnapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            cfg = _make_cfg(ws)
+            cfg.data["pools"] = [
+                {"name": "default", "harness": "codex", "mode": "cli_dispatch", "workers": 1, "worker_names": ["a"]},
+                {"name": "claude-code", "harness": "claude-code", "mode": "cli_dispatch", "workers": 1, "worker_names": ["b"]},
+            ]
+            cfg.data["workers"] = ["a", "b"]
+            cfg.save()
+            now = time.time()
+            cfg.paths.events_file.parent.mkdir(parents=True, exist_ok=True)
+
+            # Seed uploaded closing solve (oeis-1 -> worker a / codex) and queued closing solve (mo-99 -> worker b / claude-code)
+            bdir = cfg.paths.submitter_oma("submitter") / ".oma" / "batch"
+            bdir.mkdir(parents=True, exist_ok=True)
+            (bdir / "site.tsv").write_text(
+                f"{int(now - 50)}\tproofs/oeis-1.lean\t{'a' * 40}\treceipt r1\n",
+                encoding="utf-8",
+            )
+            (bdir / "queue.tsv").write_text(
+                f"{int(now - 40)}\tproofs/mo-99.lean\t{'b' * 40}\tmo-99\tnone\n",
+                encoding="utf-8",
+            )
+
+            # Events: Codex 2 pass, 1 fail, 1 lint fail, 1 claim, 1 rescue_created, 1 uploaded closing solve
+            #         Claude 1 pass, 1 claim, 1 queued closing solve, 1 unclosed partial solve (excluded)
+            #         Out-of-window event (>4h ago) excluded from 4h buckets
+            for rec in (
+                {"kind": "compile", "worker": "a", "rc": 0, "ts_epoch": now - 120},
+                {"kind": "compile", "worker": "a", "rc": 0, "ts_epoch": now - 100},
+                {"kind": "compile", "worker": "a", "rc": 1, "ts_epoch": now - 80},
+                {"kind": "compile_lint_fail", "worker": "a", "ts_epoch": now - 60},
+                {"kind": "claim", "worker": "a", "problem": "oeis-1", "ts_epoch": now - 150},
+                {"kind": "submit_ok", "worker": "a", "problem": "oeis-1", "ts_epoch": now - 50},
+                {"kind": "compile", "worker": "b", "rc": 0, "ts_epoch": now - 200},
+                {"kind": "claim", "worker": "b", "problem": "mo-99", "ts_epoch": now - 220},
+                {"kind": "submit_ok", "worker": "b", "problem": "mo-99", "ts_epoch": now - 40},
+                {"kind": "atomic_submit_ok", "worker": "b", "is_unclosed_partial": True, "items": ["open-p.R1", "open-p.R1.H1"], "ts_epoch": now - 30},
+                {"kind": "compile", "worker": "a", "rc": 0, "ts_epoch": now - 5 * 3600},
+            ):
+                append_jsonl(cfg.paths.events_file, rec)
+
+            lean_src = ws / "mse10.lean"
+            lean_src.write_text(
+                "import Mathlib\n"
+                "lemma h1 : True := trivial\n"
+                "lemma h2 : True := trivial\n"
+                "theorem goal : True := by sorry\n",
+                encoding="utf-8",
+            )
+            rescue.create_rescue_bundle(cfg, "a", "mse-10.R1.H1", lean_src, reason="two helpers")
+            rj = cfg.paths.rescue_dir / "mse-10.R1.H1.json"
+            rd = json.loads(rj.read_text(encoding="utf-8"))
+            rd["attempts"] = 3
+            rj.write_text(json.dumps(rd), encoding="utf-8")
+
+            with mock.patch("lts_fleet.overseer.probe_host", return_value=HostSnapshot("linux", 8, 32.0, 20.0, 12.0, 37.5, 1.0)):
+                audit = overseer.run_audit(cfg, window_minutes=20)
+
+            inc = audit["incremental_progress"]
+            self.assertEqual(inc["bucket_minutes"], 15)
+            self.assertEqual(len(inc["buckets_4h"]), 16)
+            f4 = inc["funnel_4h"]
+            self.assertEqual(f4["checks_pass"], 3)
+            self.assertEqual(f4["checks_fail"], 2)
+            self.assertEqual(f4["checks_total"], 5)
+            self.assertEqual(f4["pass_pct"], 60)
+            self.assertEqual(f4["claims"], 2)
+            self.assertEqual(f4["rescues"], 1)
+            self.assertEqual(f4["closed_uploaded"], 1)
+            self.assertEqual(f4["closed_queued"], 1)
+            self.assertEqual(f4["closed"], 2)
+
+            mat = inc["rescue_maturity"]
+            self.assertEqual(mat["multi_with_lemmas"], 1)
+            self.assertEqual(mat["single_with_lemmas"], 0)
+            self.assertEqual(mat["raw_open"], 0)
+            self.assertEqual(mat["proven_lemmas"], 2)
+
+            bh = inc["by_harness"]
+            self.assertEqual(len(bh["codex"]["buckets_4h"]), 16)
+            self.assertEqual(bh["codex"]["funnel_4h"]["checks_pass"], 2)
+            self.assertEqual(bh["codex"]["funnel_4h"]["closed_uploaded"], 1)
+            self.assertEqual(bh["codex"]["rescue_maturity"]["multi_with_lemmas"], 1)
+            self.assertEqual(bh["claude-code"]["funnel_4h"]["checks_pass"], 1)
+            self.assertEqual(bh["claude-code"]["funnel_4h"]["closed_queued"], 1)
+            self.assertEqual(bh["claude-code"]["funnel_4h"]["closed"], 1)
+            self.assertEqual(inc["verified_waiting_upload"]["by_harness"]["claude-code"]["total"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

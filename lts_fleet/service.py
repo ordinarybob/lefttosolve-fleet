@@ -2403,6 +2403,7 @@ def _clamp_pref_int(val: Any, lo: int, hi: int) -> int | None:
 _VALID_OVERVIEW_WIN_IDS: tuple[str, ...] = (
     "hero-internal",
     "hero-external",
+    "progress",
     "resources",
     "pipeline",
     "services",
