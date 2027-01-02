@@ -2375,7 +2375,9 @@ def _run_maybe_streamed(
                     pass
 
     if sys.platform == "win32":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | int(
+        popen_kwargs["creationflags"] = int(
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        ) | int(
             getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         )
         mk_job = getattr(_resources_mod, "_create_win_kill_on_close_job", None)

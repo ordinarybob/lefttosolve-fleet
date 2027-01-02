@@ -764,7 +764,7 @@ class ResourcesProcessTreeAndGateTests(_IsolatedBatch2TestCase):
             "token": "ship-tok",
             "priority": "shipping",
             "ts": now - 5.0,
-            "mono_ts": time.monotonic() - 5.0,
+            "mono_ts": 1000.0,
             "stale_sec": 120.0,
             "max_age_sec": 960.0,
             "max_slots": 2,
@@ -846,6 +846,8 @@ class ResourcesProcessTreeAndGateTests(_IsolatedBatch2TestCase):
                 gate.release()
 
         # Even if slot_00.lock acquisition races and returns None, starvation escape must NEVER spill to slot_01.lock.
+        shipping_meta_race = dict(shipping_meta, ts=time.time(), mono_ts=2000.0)
+        shipping_ticket.write_text(json.dumps(shipping_meta_race) + "\n", encoding="utf-8")
         attempted_race: list[int] = []
         mono_race = [0]
 
@@ -951,6 +953,8 @@ class ResourcesProcessTreeAndGateTests(_IsolatedBatch2TestCase):
         ), mock.patch.object(
             resources.os, "getppid", return_value=1
         ), mock.patch.object(
+            resources.os, "getpgrp", return_value=600, create=True
+        ), mock.patch.object(
             resources.os, "getpgid", side_effect=lambda p: fake_table[p][1], create=True
         ), mock.patch.object(
             resources.os, "killpg", side_effect=lambda pg, s: killpg_log.append((pg, s)), create=True
@@ -995,6 +999,8 @@ class ResourcesProcessTreeAndGateTests(_IsolatedBatch2TestCase):
             resources.os, "getpid", return_value=500
         ), mock.patch.object(
             resources.os, "getppid", return_value=1
+        ), mock.patch.object(
+            resources.os, "getpgrp", return_value=500, create=True
         ), mock.patch.object(
             resources.os, "getpgid", side_effect=lambda p: root_only_table[p][1], create=True
         ), mock.patch.object(
@@ -1240,7 +1246,7 @@ class DaemonCtlAndTraySafetyTests(_IsolatedBatch2TestCase):
         self.assertIn("submitter-1", snap.status_warning)
         self.assertEqual(snap.workspace_error, "")
 
-        if hasattr(tray, "Win32TrayController"):
+        if callable(getattr(tray, "Win32TrayController", None)):
             quit_ev = threading.Event()
             ctrl = tray.Win32TrayController(svc, on_open_ui=lambda: None, on_quit_gui=quit_ev.set)
             ctrl._hwnd = 0
@@ -1380,6 +1386,12 @@ class DaemonCtlAndTraySafetyTests(_IsolatedBatch2TestCase):
         with mock.patch.object(resources, "host_boot_id", return_value=cur_boot), mock.patch.object(
             daemon_ctl, "host_boot_id", return_value=cur_boot
         ), mock.patch.object(
+            resources, "_batch_proc_status", return_value=None
+        ), mock.patch.object(
+            daemon_ctl, "_batch_proc_status", return_value=None
+        ), mock.patch.object(
+            resources, "_linux_read_pid_stat", return_value=None
+        ), mock.patch.object(
             resources, "pid_probe_state", side_effect=_fake_probe
         ), mock.patch.object(
             resources, "process_start_id", side_effect=_fake_start
@@ -1405,6 +1417,12 @@ class DaemonCtlAndTraySafetyTests(_IsolatedBatch2TestCase):
         rec_path.write_text(json.dumps(rec_payload, indent=2) + "\n", encoding="utf-8")
         with mock.patch.object(resources, "host_boot_id", return_value=cur_boot), mock.patch.object(
             daemon_ctl, "host_boot_id", return_value=cur_boot
+        ), mock.patch.object(
+            resources, "_batch_proc_status", return_value=None
+        ), mock.patch.object(
+            daemon_ctl, "_batch_proc_status", return_value=None
+        ), mock.patch.object(
+            resources, "_linux_read_pid_stat", return_value=None
         ), mock.patch.object(
             resources, "pid_probe_state", side_effect=_fake_probe
         ), mock.patch.object(

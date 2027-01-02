@@ -2134,7 +2134,7 @@ def run_managed_subprocess(
     job: Any = None
     job_assigned = False
     if sys.platform == "win32":
-        cflags = subprocess.CREATE_NEW_PROCESS_GROUP | int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        cflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)) | int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
         if budget is not None and budget.win_priority:
             cflags |= budget.win_priority
         kwargs["creationflags"] = cflags
