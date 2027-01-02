@@ -924,12 +924,12 @@ def _codex_windows_sandbox_overrides() -> list[str]:
         except OSError:
             continue
         if re.search(
-            r'(?ms)^\[features\]\s*(?:[^[]*?)^\s*prefer_mxc\s*=\s*false\b',
+            r'(?ms)^\[features\][^\n]*\n(?:(?!^\[).)*?^\s*prefer_mxc\s*=\s*false\b',
             txt,
         ) and "features.prefer_mxc=false" not in overrides:
             overrides.extend(["-c", "features.prefer_mxc=false"])
         if re.search(
-            r'(?ms)^\[windows\]\s*(?:[^[]*?)^\s*sandbox\s*=\s*["\']elevated["\']',
+            r'(?ms)^\[windows\][^\n]*\n(?:(?!^\[).)*?^\s*sandbox\s*=\s*["\']elevated["\']',
             txt,
         ) and "windows.sandbox=elevated" not in overrides:
             overrides.extend(["-c", "windows.sandbox=elevated"])
